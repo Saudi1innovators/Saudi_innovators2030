@@ -156,7 +156,7 @@ The HuskyLens 2 is an AI-powered machine vision sensor designed to act as both t
 | Attribute | Details |
 | :--- | :--- |
 | **Base Kit** | RN AI Robot Structure |
-| **Custom Additions** | Laser-cut acrylic electronics deck, camera mast, sensor mounts |
+| **Custom Additions** | Laser-cut acrylic electronics deck, sensor mounts |
 
 ### Servo Motors <a id="smotors"></a>
 
