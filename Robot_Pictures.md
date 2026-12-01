@@ -30,13 +30,13 @@
   <tr>
     <td align="center">
       <h3>Left</h3>
-      <img src="https://raw.githubusercontent.com/benjames7imar/Practice/main/Right.jpeg" width="650" alt="Right View" />
+      <img src="https://raw.githubusercontent.com/benjames7imar/Practice/main/Right.jpeg" width="650" alt="Left View" />
     </td>
   </tr>
   <tr>
     <td align="center">
       <h3>Right</h3>
-      <img src="https://raw.githubusercontent.com/benjames7imar/Practice/main/Left.jpeg" width="650" alt="Left View" />
+      <img src="https://raw.githubusercontent.com/benjames7imar/Practice/main/Left.jpeg" width="650" alt="Right View" />
     </td>
   </tr>
 </table>
