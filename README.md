@@ -11,12 +11,13 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
 ## Table of Contents
 
 - [The Team](#team)
+  - [Team Photos](Team_Pictures.md)
 - [Strategy of the Robot](#strategy)
   - [Open Round](#open)
   - [Obstacle Round](#obstacle)
-- [How the Arduino Mega 2560 Was Utilized](#harduino)
+- [How the ESP32 Was Utilized](#hesp32)
 - [Robot Components](#robotcomponents)
-  - [Arduino Mega 2560](#arduinomega)
+  - [Robot Pics](Robot_Pictures.md)
   - [ESP32](#esp32)
   - [HuskyLens 2](#huskylens)
   - [RN AI Robot Structure](#structure)
@@ -28,6 +29,7 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
   - [LiPo Battery](#battery)
   - [Voltage Regulator](#vregulator)
   - [Laser Cutting](#lasercutting)
+- [3D Design & CAD](#cad)
 - [Source Code](#source-code)
 
 ---
@@ -50,7 +52,7 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
       <img src="https://images.weserv.nl/?url=github.com/benjames7imar/Practice/raw/bef8898f0bb3494be66ec2c8e1f19820696e2cb2/Ali.jpeg&w=220&h=220&fit=cover&mask=circle" width="160" alt="Ali BinMahfooz" />
       <br />
       <h3>Ali BinMahfooz</h3>
-      <sub><b>Engineering Portfolio</b></sub>
+      <sub><b>Team Member</b></sub>
       <br /><br />
       <b>Age:</b> 18<br />
       <b>University:</b> King Abdulaziz University<br />
@@ -60,7 +62,7 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
       <img src="https://images.weserv.nl/?url=github.com/benjames7imar/Practice/raw/dd0d96e82fb2a3a4f603fadafe8879ac02d2b65a/Yousef.jpeg&w=220&h=220&fit=cover&mask=circle" width="160" alt="Yousef Akram" />
       <br />
       <h3>Yousef Akram</h3>
-      <sub><b>Github Manager</b></sub>
+      <sub><b>Team Member</b></sub>
       <br /><br />
       <b>Age:</b> 18<br />
       <b>University:</b> King Abdulaziz University<br />
@@ -68,6 +70,8 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
     </td>
   </tr>
 </table>
+
+> 📸 **[View Full Team Photos (Official & Funny)](Team_Pictures.md)**
 
 Our robot combines computer vision, sensor feedback, and intelligent control to navigate the field in both open and obstacle rounds.
 
@@ -82,49 +86,37 @@ Our robot combines computer vision, sensor feedback, and intelligent control to 
 
 ### Open Round <a id="open"></a>
 
-In the open round, the robot's task is to complete three full loops around the arena without colliding with walls. The HuskyLens 2 camera analyzes live frames (identifying blue and orange markers) to keep the robot on track and detect intersections. The Arduino Mega 2560 processes sensor data, utilizes the MPU6050 IMU for yaw/heading control, and manages URM09 ultrasonic sensors to maintain safe distances from walls and corners. A DC motor with encoder, BTS7960 driver, and steering servo provide precise movement, smooth turns, and consistent distance tracking at every corner.
+In the open round, the robot's task is to complete three full loops around the arena without colliding with walls. The HuskyLens 2 camera analyzes live frames (identifying blue and orange markers) to keep the robot on track and detect intersections. The ESP32 processes sensor data, utilizes the DFRobot IMU for yaw/heading control, and manages the DFRobot ultrasonic sensors to maintain safe distances from walls and corners. A DC motor with encoder, motor driver, and steering servo provide precise movement, smooth turns, and consistent distance tracking at every corner.
 
 ### Obstacle Round <a id="obstacle"></a>
 
 In the obstacle round, colored pillars (green and red) are placed along the path. The HuskyLens 2 processes the video, applies severity-based filtering, and identifies each pillar's color, position, and distance.
 
-- **Green Pillar:** The Arduino Mega 2560 commands the steering servo and motor to turn left around the pillar.
-- **Red Pillar:** The Arduino Mega 2560 commands the steering servo and motor to turn right around the pillar.
+- **Green Pillar:** The ESP32 commands the steering servo and motor to turn left around the pillar.
+- **Red Pillar:** The ESP32 commands the steering servo and motor to turn right around the pillar.
 
-The Arduino Mega 2560 executes these instructions through the BTS7960 driver, DC motor, and steering servo, while the URM09 ultrasonic sensors (including rear sensors) confirm safe movement and clearance. This system allows the robot to complete its loops intelligently, reacting dynamically to obstacles.
+The ESP32 executes these instructions through the motor driver, DC motor, and steering servo, while the DFRobot ultrasonic sensors confirm safe movement and clearance. This system allows the robot to complete its loops intelligently, reacting dynamically to obstacles.
 
 ---
 
-## How the Arduino Mega 2560 Was Utilized in the Robot <a id="harduino"></a>
+## How the ESP32 Was Utilized in the Robot <a id="hesp32"></a>
 
-The ESP32 acts as the low-level controller, receiving commands from the Raspberry Pi and controlling the actuators.
+The ESP32 serves as the main controller and central brain of the robot, handling sensor fusion, decision-making, and actuator control:
 
-- **Central Control:** Manages the main software loop to operate the robot and execute decision-making.
-- **Vision:** Receives camera data (intersections and pillars) via UART.
-- **Motion & Steering:** Controls the drive motor and servo via the BTS7960 driver.
-- **Sensors & Navigation:** Reads the MPU6050 gyroscope to stabilize heading and URM09 sensors to avoid obstacles and center the robot in corridors.
+- **Central Control:** Manages the main software loop to operate the robot and execute real-time navigation logic.
+- **Vision:** Receives processed camera data (intersections and colored pillars) from the HuskyLens 2 via UART/I2C.
+- **Motion & Steering:** Controls the drive motor via the motor driver and commands the steering servo via PWM.
+- **Sensors & Navigation:** Reads the DFRobot IMU to stabilize heading and processes the 3x DFRobot ultrasonic sensors to avoid obstacles and center the robot in corridors.
 
 ---
 
 ## Robot Components <a id="robotcomponents"></a>
 
-### Arduino Mega 2560 <a id="arduinomega"></a>
-
-The Arduino Mega 2560 serves as the main controller. It receives data from the HUSKYLENS 2 and controls:
-
-- DC motors for movement.
-- Servo motors for steering.
-- A buzzer for sound alerts. It also reads the MPU6050 gyro sensor to track heading and maintain accurate orientation.
-
-| Attribute | Details |
-| :--- | :--- |
-| **Model / Spec** | Arduino Mega 2560 (ATmega2560) |
-| **Interface** | UART, I2C, PWM |
-| **Power** | 5V regulated |
+> 🤖 **[View Robot Pics (Front, Back, Top, Bottom, Right, Left)](Robot_Pictures.md)**
 
 ### ESP32 <a id="esp32"></a>
 
-Acts as the low-level microcontroller interfacing between high-level vision/processing and the robot's sensors and actuators.
+The ESP32 serves as the main microcontroller. It receives vision data from the HUSKYLENS 2, reads the DFRobot IMU and ultrasonic sensors, and controls the drive motor, steering servo, and alert buzzer.
 
 | Attribute | Details |
 | :--- | :--- |
@@ -138,7 +130,7 @@ The HuskyLens 2 is an AI-powered machine vision sensor designed to act as both t
 
 - **Edge AI Processing:** It independently analyzes images to recognize colors, objects, lines, and faces, taking the computational load off the main microcontroller.
 - **Click-to-Learn Training:** Using its built-in screen and buttons, it can learn to identify new objects or colors instantly without requiring external computers or complex programming.
-- **Ready-to-Use Data:** It transmits processed results (X, Y coordinates, width, height, and IDs) directly to controllers like Arduino via UART or I2C, making it highly efficient for autonomous tasks for real-time image processing in robotics.
+- **Ready-to-Use Data:** It transmits processed results (X, Y coordinates, width, height, and IDs) directly to the ESP32 via UART or I2C, making it highly efficient for real-time image processing in robotics.
 
 | Attribute | Details |
 | :--- | :--- |
@@ -156,7 +148,7 @@ The HuskyLens 2 is an AI-powered machine vision sensor designed to act as both t
 | Attribute | Details |
 | :--- | :--- |
 | **Base Kit** | RN AI Robot Structure |
-| **Custom Additions** | Laser-cut acrylic electronics deck, sensor mounts |
+| **Custom Additions** | Laser-cut acrylic electronics deck, camera mast, sensor mounts |
 
 ### Servo Motors <a id="smotors"></a>
 
@@ -174,7 +166,7 @@ Drive the robot's wheels, enabling forward and backward movement with closed-loo
 | Attribute | Details |
 | :--- | :--- |
 | **Motor Spec** | DC Geared Motor with Quadrature Encoder |
-| **Motor Driver** | BTS7960 High-Current H-Bridge Motor Driver (up to 43A) |
+| **Motor Driver** | High-Current H-Bridge Motor Driver |
 | **Control** | PWM + Direction / Enable |
 
 ### Differential Mechanism <a id="diff"></a>
@@ -193,24 +185,24 @@ Placed around the robot to provide *360° obstacle detection*. More accurate and
 
 | Attribute | Details |
 | :--- | :--- |
-| **Model / Spec** | 3x DFRobot URM09 Ultrasonic Sensors |
+| **Model / Spec** | 3x DFRobot Ultrasonic Sensors |
 | **Interface** | I2C, Analog |
 | **Operating Voltage** | 3.3V – 5.5V |
 
 ### DFRobot IMU (Gyro Sensor) <a id="gyro"></a>
 
-Measures angular velocity and orientation, sending heading feedback to stabilize turns and straight-line driving.
+Measures angular velocity and orientation, sending heading feedback to the ESP32 to stabilize turns and straight-line driving.
 
 | Attribute | Details |
 | :--- | :--- |
-| **Model / Spec** | DFRobot IMU Sensor (MPU6050 / 6-DOF Gyro + Accelerometer) |
+| **Model / Spec** | DFRobot IMU Sensor (6-DOF Gyro + Accelerometer) |
 | **Tracked Axis** | Yaw / Heading angle & angular velocity |
 | **Interface** | I2C |
 | **Operating Voltage** | 3.3V – 5V |
 
 ### LiPo Battery <a id="battery"></a>
 
-A rechargeable battery serves as the primary power source for the entire system. It is carefully selected to provide enough current to support the controllers and multiple motors simultaneously. The capacity ensures that the robot can complete several rounds in competition without recharging.
+A rechargeable battery serves as the primary power source for the entire system. It is carefully selected to provide enough current to support the ESP32 and multiple motors simultaneously. The capacity ensures that the robot can complete several rounds in competition without recharging.
 
 | Attribute | Details |
 | :--- | :--- |
@@ -236,6 +228,12 @@ A laser cutter was used to manufacture acrylic plates that serve as mounting bas
 
 ---
 
-## Source Code
+## 3D Design & CAD <a id="cad"></a>
 
-All source codes are available in the `src` directory.
+All custom 3D models, sensor brackets, and laser-cut acrylic CAD files are available in the **[3D Design & CAD](models/)** directory.
+
+---
+
+## Source Code <a id="source-code"></a>
+
+All source codes are available in the **[src](src/)** directory.
