@@ -19,7 +19,7 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
 - [Robot Components](#robotcomponents)
   - [Robot Pics](Robot_Pictures.md)
   - [ESP32-WROOM-32D](#esp32)
-    - [Circuit, Schematic & Pin Map](Circuit_Diagrams.md)
+    - [Circuit, Schematic & Pin Map](Circuit_Schematic_&_Pin_Map.md)
   - [HuskyLens V2](#huskylens)
   - [RN AI Robot Structure](#structure)
   - [Steering Servo](#smotors)
@@ -122,7 +122,7 @@ The ESP32-WROOM-32D serves as the main controller and central brain of the robot
 
 Main controller for the robot: reads sensors and camera, calculates yaw angle, controls the motor and servo, and runs the Wi-Fi Dashboard and OTA.
 
-> 🔌 **[View Circuit Diagram, Schematic & Pin Map](Circuit_Diagrams.md)**
+> 🔌 **[View Circuit Diagram, Schematic & Pin Map](Circuit_Schematic_&_Pin_Map.md)**
 
 | Attribute | Details |
 | :--- | :--- |
