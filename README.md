@@ -252,7 +252,7 @@ A laser cutter was used to manufacture a single gear for the robot.
 
 ## 3D Design & CAD <a id="cad"></a>
 
-All custom 3D models, sensor brackets, and CAD files are available in the **[3D Design & CAD](models/)** directory.
+All custom 3D models, sensor brackets, and CAD files are available in the **[3D Design & CAD](3D_Design_&_CAD.md)** directory.
 
 ---
 
