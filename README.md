@@ -18,17 +18,20 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
 - [How the ESP32 Was Utilized](#hesp32)
 - [Robot Components](#robotcomponents)
   - [Robot Pics](Robot_Pictures.md)
-  - [ESP32](#esp32)
-  - [HuskyLens 2](#huskylens)
+  - [ESP32-WROOM-32D](#esp32)
+  - [HuskyLens V2](#huskylens)
   - [RN AI Robot Structure](#structure)
-  - [Servo Motors](#smotors)
-  - [DC Motor & Motor Driver](#dc)
+  - [Steering Servo](#smotors)
+  - [DC Geared Motor, Encoder & L298/L298N Driver](#dc)
   - [Differential Mechanism](#diff)
-  - [DF Ultrasonic Sensors](#ussensor)
-  - [DFRobot IMU (Gyro Sensor)](#gyro)
-  - [LiPo Battery](#battery)
+  - [Ultrasonic Sensors (Front, Left, Right)](#ussensor)
+  - [BNO055 IMU (Gyro Sensor)](#gyro)
+  - [BMP280 Sensor](#bmp280)
+  - [ST7789 TFT Display, Buzzer & Start Button](#ui)
+  - [Battery / Power Supply](#battery)
   - [Voltage Regulator](#vregulator)
   - [Laser Cutting](#lasercutting)
+    - [Laser Cut](Laser_Cut.md)
 - [3D Design & CAD](#cad)
 - [Source Code](#source-code)
 
@@ -86,27 +89,27 @@ Our robot combines computer vision, sensor feedback, and intelligent control to 
 
 ### Open Round <a id="open"></a>
 
-In the open round, the robot's task is to complete three full loops around the arena without colliding with walls. The HuskyLens 2 camera analyzes live frames (identifying blue and orange markers) to keep the robot on track and detect intersections. The ESP32 processes sensor data, utilizes the DFRobot IMU for yaw/heading control, and manages the DFRobot ultrasonic sensors to maintain safe distances from walls and corners. A DC motor with encoder, motor driver, and steering servo provide precise movement, smooth turns, and consistent distance tracking at every corner.
+In the open round, the robot's task is to complete three full loops around the arena without colliding with walls. The HuskyLens V2 camera analyzes live frames (identifying BLUE and ORANGE markers) to keep the robot on track and detect intersections. The ESP32-WROOM-32D processes sensor data, utilizes the BNO055 IMU for yaw/heading control, and manages the front, left, and right ultrasonic sensors to maintain safe distances from walls and corners. A DC geared motor with encoder, L298/L298N driver, and steering servo provide precise movement, smooth turns, and consistent distance tracking at every corner.
 
 ### Obstacle Round <a id="obstacle"></a>
 
-In the obstacle round, colored pillars (green and red) are placed along the path. The HuskyLens 2 processes the video, applies severity-based filtering, and identifies each pillar's color, position, and distance.
+In the obstacle round, colored pillars (GREEN and RED) are placed along the path. The HuskyLens V2 processes the video, applies severity-based filtering, and identifies each pillar's color, position, and distance.
 
-- **Green Pillar:** The ESP32 commands the steering servo and motor to turn left around the pillar.
-- **Red Pillar:** The ESP32 commands the steering servo and motor to turn right around the pillar.
+- **GREEN Pillar:** The ESP32 commands the steering servo and motor to turn left around the pillar.
+- **RED Pillar:** The ESP32 commands the steering servo and motor to turn right around the pillar.
 
-The ESP32 executes these instructions through the motor driver, DC motor, and steering servo, while the DFRobot ultrasonic sensors confirm safe movement and clearance. This system allows the robot to complete its loops intelligently, reacting dynamically to obstacles.
+The ESP32 executes these instructions through the L298/L298N driver, DC geared motor, and steering servo, while the ultrasonic sensors confirm safe movement and clearance. This system allows the robot to complete its loops intelligently, reacting dynamically to obstacles.
 
 ---
 
 ## How the ESP32 Was Utilized in the Robot <a id="hesp32"></a>
 
-The ESP32 serves as the main controller and central brain of the robot, handling sensor fusion, decision-making, and actuator control:
+The ESP32-WROOM-32D serves as the main controller and central brain of the robot, handling sensor fusion, decision-making, actuator control, Wi-Fi Dashboard, and OTA:
 
-- **Central Control:** Manages the main software loop to operate the robot and execute real-time navigation logic.
-- **Vision:** Receives processed camera data (intersections and colored pillars) from the HuskyLens 2 via UART/I2C.
-- **Motion & Steering:** Controls the drive motor via the motor driver and commands the steering servo via PWM.
-- **Sensors & Navigation:** Reads the DFRobot IMU to stabilize heading and processes the 3x DFRobot ultrasonic sensors to avoid obstacles and center the robot in corridors.
+- **Central Control:** Reads sensors and camera data, calculates yaw angle, manages the main software loop, and runs Wi-Fi Dashboard and OTA
+- **Vision:** Receives processed camera data (BLUE/ORANGE intersections and RED/GREEN pillars) from HuskyLens V2 via UART (RX=16, TX=17, 9600 baud)
+- **Motion & Steering:** Drives the main DC motor via L298/L298N (ENA=25, IN1=18, IN2=19) and commands the steering servo on GPIO 27 (Center ≈ 87°, Left ≈ 104°, Right ≈ 68°)
+- **Sensors & Navigation:** Reads BNO055 IMU (I²C: SDA=21, SCL=22, address 0x28) for yaw/90° turns/stall detection, BMP280 on the same I²C bus, encoder pins (A=34, B=35) for linear distance, and Front (GPIO 32), Left (GPIO 33), and Right (GPIO 23) ultrasonic sensors
 
 ---
 
@@ -114,60 +117,57 @@ The ESP32 serves as the main controller and central brain of the robot, handling
 
 > 🤖 **[View Robot Pics (Front, Back, Top, Bottom, Right, Left)](Robot_Pictures.md)**
 
-### ESP32 <a id="esp32"></a>
+### ESP32-WROOM-32D <a id="esp32"></a>
 
-The ESP32 serves as the main microcontroller. It receives vision data from the HUSKYLENS 2, reads the DFRobot IMU and ultrasonic sensors, and controls the drive motor, steering servo, and alert buzzer.
-
-| Attribute | Details |
-| :--- | :--- |
-| **Model / Spec** | ESP32 Development Board (Dual-core 32-bit, Wi-Fi/BLE) |
-| **Interface** | UART, I2C, PWM |
-| **Operating Voltage** | 3.3V logic (5V regulated input) |
-
-### HUSKYLENS 2 <a id="huskylens"></a>
-
-The HuskyLens 2 is an AI-powered machine vision sensor designed to act as both the "eyes and brain" for robotics and embedded systems.
-
-- **Edge AI Processing:** It independently analyzes images to recognize colors, objects, lines, and faces, taking the computational load off the main microcontroller.
-- **Click-to-Learn Training:** Using its built-in screen and buttons, it can learn to identify new objects or colors instantly without requiring external computers or complex programming.
-- **Ready-to-Use Data:** It transmits processed results (X, Y coordinates, width, height, and IDs) directly to the ESP32 via UART or I2C, making it highly efficient for real-time image processing in robotics.
+Main controller for the robot: reads sensors and camera, calculates yaw angle, controls the motor and servo, and runs the Wi-Fi Dashboard and OTA.
 
 | Attribute | Details |
 | :--- | :--- |
-| **Model / Spec** | DFRobot HuskyLens 2 AI Vision Sensor |
-| **Interface** | UART, I2C |
-| **Operating Voltage** | 3.3V – 5.0V |
-| **Detected Targets** | Blue/orange lane markers, green/red obstacle pillars |
+| **Model / Spec** | ESP32-WROOM-32D |
+| **Quantity** | 1 |
+| **Connection** | Main board |
+
+### HuskyLens V2 <a id="huskylens"></a>
+
+Smart camera for recognizing BLUE / ORANGE intersections and RED / GREEN pillars, using object dimensions to estimate distance and size.
+
+| Attribute | Details |
+| :--- | :--- |
+| **Model / Spec** | HuskyLens V2 |
+| **Quantity** | 1 |
+| **Connection** | UART: RX=16, TX=17, 9600 baud |
 
 ### RN AI Robot Structure <a id="structure"></a>
 
-- **Base Chassis & Rails:** Provides the lower perforated deck and main chassis rails that form the structural foundation of the robot.
-- **Wheels & Drivetrain:** Supplies the pre-built wheels and geared drive hubs used for mobility and movement.
-- **Mechanical Integration:** Offers a solid and reliable mounting platform for the motors and base structure, which was extended using custom laser-cut acrylic boards for our electronics deck, camera mast, and sensors.
+- **Base Chassis & Rails:** Provides the lower perforated deck and main chassis rails that form the structural foundation of the robot
+- **Wheels & Drivetrain:** Supplies the pre-built wheels and geared drive hubs used for mobility and movement
+- **Mechanical Integration:** Offers a solid and reliable mounting platform for the motors, steering linkage, and base structure
 
 | Attribute | Details |
 | :--- | :--- |
-| **Base Kit** | RN AI Robot Structure |
-| **Custom Additions** | Laser-cut acrylic electronics deck, camera mast, sensor mounts |
+| **Model / Spec** | Robot Chassis + Wheels + Steering Linkage |
+| **Quantity** | 1 set |
+| **Connection** | Mechanical |
 
-### Servo Motors <a id="smotors"></a>
+### Steering Servo <a id="smotors"></a>
 
-Used for steering and camera adjustments. Provide precise angular positioning.
-
-| Attribute | Details |
-| :--- | :--- |
-| **Role** | Front wheel steering & camera angle adjustment |
-| **Control Signal** | PWM |
-
-### DC Motor & Motor Driver <a id="dc"></a>
-
-Drive the robot's wheels, enabling forward and backward movement with closed-loop speed/distance feedback.
+Steers the robot's wheels left and right like a car steering system (baseline angles ≈ Center: 87°, Left: 104°, Right: 68°).
 
 | Attribute | Details |
 | :--- | :--- |
-| **Motor Spec** | DC Geared Motor with Quadrature Encoder |
-| **Motor Driver** | High-Current H-Bridge Motor Driver |
-| **Control** | PWM + Direction / Enable |
+| **Model / Spec** | Steering Servo |
+| **Quantity** | 1 |
+| **Connection** | GPIO 27 |
+
+### DC Geared Motor, Encoder & L298/L298N Driver <a id="dc"></a>
+
+Drives the robot forward and backward via the L298/L298N driver (direction and PWM speed), while the encoder measures linear distance accurately (not used as the primary turn-angle reference).
+
+| Attribute | Details |
+| :--- | :--- |
+| **DC Geared Motor (Qty: 1)** | Driven via L298 / L298N |
+| **Motor Encoder (Qty: 1)** | Encoder A=34, B=35 |
+| **L298 / L298N Driver (Qty: 1)** | ENA=25, IN1=18, IN2=19 |
 
 ### Differential Mechanism <a id="diff"></a>
 
@@ -179,38 +179,59 @@ Ensures smooth turning by allowing rear wheels to rotate at different speeds. Im
 | **Position** | Rear drive axle |
 | **Purpose** | Prevents wheel slip during tight corners and improves stability |
 
-### DF Ultrasonic Sensors <a id="ussensor"></a>
+### Ultrasonic Sensors (Front, Left, Right) <a id="ussensor"></a>
 
-Placed around the robot to provide *360° obstacle detection*. More accurate and stable than traditional ultrasonic modules.
-
-| Attribute | Details |
-| :--- | :--- |
-| **Model / Spec** | 3x DFRobot Ultrasonic Sensors |
-| **Interface** | I2C, Analog |
-| **Operating Voltage** | 3.3V – 5.5V |
-
-### DFRobot IMU (Gyro Sensor) <a id="gyro"></a>
-
-Measures angular velocity and orientation, sending heading feedback to the ESP32 to stabilize turns and straight-line driving.
+Measures distances to the front (intersection conditions, wall approach, front protection) as well as the left and right sides to assist with path alignment and wall avoidance.
 
 | Attribute | Details |
 | :--- | :--- |
-| **Model / Spec** | DFRobot IMU Sensor (6-DOF Gyro + Accelerometer) |
-| **Tracked Axis** | Yaw / Heading angle & angular velocity |
-| **Interface** | I2C |
-| **Operating Voltage** | 3.3V – 5V |
+| **Ultrasonic Sensor – Front (Qty: 1)** | GPIO 32 |
+| **Ultrasonic Sensor – Left (Qty: 1)** | GPIO 33 |
+| **Ultrasonic Sensor – Right (Qty: 1)** | GPIO 23 |
 
-### LiPo Battery <a id="battery"></a>
+### BNO055 IMU (Gyro Sensor) <a id="gyro"></a>
 
-A rechargeable battery serves as the primary power source for the entire system. It is carefully selected to provide enough current to support the ESP32 and multiple motors simultaneously. The capacity ensures that the robot can complete several rounds in competition without recharging.
+Measures robot heading and yaw for path stabilization, 90° turns, returning to corridor heading, and detecting stuck/stall states.
 
 | Attribute | Details |
 | :--- | :--- |
-| **Chemistry / Type** | Rechargeable Lithium Polymer (LiPo) Battery Pack |
+| **Model / Spec** | BNO055 IMU |
+| **Quantity** | 1 |
+| **Connection** | I²C: SDA=21, SCL=22, Address 0x28 |
+
+### BMP280 Sensor <a id="bmp280"></a>
+
+Measures atmospheric pressure and temperature on the shared I²C bus.
+
+| Attribute | Details |
+| :--- | :--- |
+| **Model / Spec** | BMP280 |
+| **Quantity** | 1 |
+| **Connection** | I²C: SDA=21, SCL=22 |
+
+### ST7789 TFT Display, Buzzer & Start Button <a id="ui"></a>
+
+Provides on-robot status and run/mission telemetry on the display, start/end/alert tones via the buzzer, and manual mission start without needing a computer or dashboard.
+
+| Attribute | Details |
+| :--- | :--- |
+| **ST7789 TFT 240×280 (Qty: 1)** | SCK=26, MOSI=4, CS=15, DC=5 |
+| **Buzzer (Qty: 1)** | GPIO 14 |
+| **Start Push Button (Qty: 1)** | GPIO 13 |
+
+### Battery / Power Supply <a id="battery"></a>
+
+Supplies appropriate power to the controller, motor, servo, and sensors so the robot can complete rounds reliably.
+
+| Attribute | Details |
+| :--- | :--- |
+| **Model / Spec** | Battery / Power Supply |
+| **Quantity** | 1 |
+| **Connection** | According to the power system used |
 
 ### Voltage Regulator <a id="vregulator"></a>
 
-Since the battery provides higher voltage than the sensors and controllers can handle, a voltage regulator is used to step it down to a stable 5V. This prevents electrical noise or power surges from damaging sensitive electronics such as the ESP32 and DF ultrasonic sensors.
+Since the battery provides higher voltage than the sensors and controllers can handle, a voltage regulator is used to step it down to a stable 5V. This prevents electrical noise or power surges from damaging sensitive electronics such as the ESP32 and ultrasonic sensors.
 
 | Attribute | Details |
 | :--- | :--- |
@@ -219,18 +240,19 @@ Since the battery provides higher voltage than the sensors and controllers can h
 
 ### Laser Cutting <a id="lasercutting"></a>
 
-A laser cutter was used to manufacture acrylic plates that serve as mounting bases for electronics. Acrylic was chosen for its rigidity and precision, ensuring that all sensors and boards remain firmly in place during high-speed movement.
+A laser cutter was used to manufacture a single gear for the robot.
+
+> ⚙️ **[View Laser Cut Details](Laser_Cut.md)**
 
 | Attribute | Details |
 | :--- | :--- |
-| **Material** | Cast Acrylic Sheet |
-| **Parts Cut** | Electronics mounting deck, HuskyLens 2 camera mast, ultrasonic mounts |
+| **Parts Cut** | Gear |
 
 ---
 
 ## 3D Design & CAD <a id="cad"></a>
 
-All custom 3D models, sensor brackets, and laser-cut acrylic CAD files are available in the **[3D Design & CAD](models/)** directory.
+All custom 3D models, sensor brackets, and CAD files are available in the **[3D Design & CAD](models/)** directory.
 
 ---
 
