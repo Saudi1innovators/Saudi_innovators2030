@@ -1,0 +1,2425 @@
+void beginRace(){
+  if(otaActive||estop){logLine("START_DENIED OTA_OR_ESTOP");return;}
+  if(state!=IDLE&&state!=FINISHED&&state!=FAULT){logLine("START_DENIED NOT_IDLE");return;}
+  if(!motorPwmReady||!servoPwmReady){logLine("START_DENIED PWM_NOT_READY");return;}
+  if(!yawFresh()){logLine("START_DENIED IMU_NOT_READY");return;}
+  if(!cameraReady){logLine("START_DENIED CAMERA_NOT_READY");return;}
+  resetRace(false);yawResetToCurrentPending=false;
+  raceStartRawHeading=lastHeading;raceReferenceLocked=true;yaw=0;yawRate=0;yawTarget=0;resetYawSteeringFilter();
+  raceStarted=millis();raceRunning=true;cameraPollingEnabled=true;allowCameraMarker=false;allowPillarEvents=false;
+
+  frontCm=leftCm=rightCm=999;frontMs=leftMs=rightMs=0;frontSeq=leftSeq=rightSeq=0;
+  frontPollMs=0;frontInvalidStreak=0;frontNoEchoLogged=false;
+  clearCameraEvents();
+  selectionStartedMs=millis();selectionLastLeftSeq=selectionLastRightSeq=0;
+  setMissionState(CHALLENGE_SELECTION);
+  logLine(String("MISSION_START ZERO_LOCK rawBNO=")+String(raceStartRawHeading,2)+
+          " surpriseSelected="+String(comp.surpriseRuleEnabled));
+}
+
+void serviceChallengeSelection(){
+  stopMotor();writeSteering(0,true);
+  if((uint32_t)(millis()-selectionStartedMs)>comp.selectionTimeoutMs){stopForFault("CHALLENGE_SELECTION_TIMEOUT");return;}
+  if(!sideFresh(true)||!sideFresh(false))return;
+  if(leftSeq==selectionLastLeftSeq||rightSeq==selectionLastRightSeq)return;
+  selectionLastLeftSeq=leftSeq;selectionLastRightSeq=rightSeq;
+  const bool outside=(leftCm>=comp.insideParkingCm && rightCm>=comp.insideParkingCm);
+  if(outside){
+    selectionOpenCount++;selectionDirCount=0;selectionDirCandidate=0;
+    if(selectionOpenCount>=comp.openConfirmPairs){
+      missionMode=MODE_OPEN;routeDir=0;cornerArmed=true;allowCameraMarker=true;allowPillarEvents=false;
+      lastCornerTicks=encoderTicks;lastCornerCompletedAt=millis();setMissionState(CORRIDOR);
+      logLine(String("CHALLENGE_SELECTED OPEN pairs=")+String(selectionOpenCount));
+    }
+    return;
+  }
+  selectionOpenCount=0;float diff=leftCm-rightCm;float ad=fabsf(diff);
+  if(ad<comp.directionWeakDiffCm){selectionDirCount=0;selectionDirCandidate=0;return;}
+  int cand=diff>0?+1:-1;uint8_t need=ad>=comp.directionStrongDiffCm?comp.directionStrongPairs:comp.directionWeakPairs;
+  if(cand!=selectionDirCandidate){selectionDirCandidate=cand;selectionDirCount=1;}else if(selectionDirCount<255)selectionDirCount++;
+  if(selectionDirCount>=need){
+    missionMode=MODE_PILLARS;routeDir=cand;cornerArmed=false;allowCameraMarker=false;allowPillarEvents=false;
+    parkingExitStage=0;setMissionState(PARK_EXIT_SETTLE);
+    logLine(String("CHALLENGE_SELECTED PILLARS route=")+(routeDir>0?"BLUE_LEFT":"ORANGE_RIGHT")+
+            " L="+String(leftCm,1)+" R="+String(rightCm,1)+" pairs="+String(selectionDirCount));
+  }
+}
+
+float parkingExitSteerForStage(uint8_t stage){
+  if(stage>3)stage=3;
+  return routeDir>0?blueExitSteer[stage]:orangeExitSteer[stage];
+}
+float parkingExitDistance(uint8_t stage){
+  if(stage>3)stage=3;
+  return routeDir>0?blueExitCm[stage]:orangeExitCm[stage];
+}
+
+void serviceParkingExit(){
+  if(parkingExitStage>=4){writeSteering(0,true);yawTarget=0;cornerArmed=true;allowCameraMarker=true;allowPillarEvents=true;lastCornerTicks=encoderTicks;resetCourseCorridorTracker();setMissionState(CORRIDOR);logLine("PK_EXIT");return;}
+  if(state==PARK_EXIT_SETTLE){
+    stopMotor();writeSteering(parkingExitSteerForStage(parkingExitStage));
+    if((uint32_t)(millis()-stateEnteredAt)>=comp.exitSteerSettleMs){
+      logLine(String("PARK_EXIT_STAGE_BEGIN route=")+(routeDir>0?"BLUE":"ORANGE")+
+              " stage="+String(parkingExitStage+1)+
+              " cm="+String(parkingExitDistance(parkingExitStage),1)+
+              " steer="+String(parkingExitSteerForStage(parkingExitStage),1));
+      setMissionState(PARK_EXIT_MOVE);
+    }
+    return;
+  }
+  if(state==PARK_EXIT_MOVE){
+
+    if((uint32_t)(millis()-stateEnteredAt)>comp.exitStageTimeoutMs){stopForFault("PARK_EXIT_STAGE_TIMEOUT");return;}
+    if(!encoderProgressHealthy(comp.encoderNoProgressTimeoutMs)){stopForFault("PARK_EXIT_ENCODER_NO_PROGRESS");return;}
+    if(traveledCm(stateStartTicks)>=parkingExitDistance(parkingExitStage)){stopMotor();setMissionState(PARK_EXIT_BRAKE);return;}
+    writeSteering(parkingExitSteerForStage(parkingExitStage));
+    int pwm=(parkingExitStage==1)?-(int)comp.exitReversePwm:(int)comp.exitForwardPwm;
+    commandMotor(pwm,"PARK_EXIT");return;
+  }
+  if(state==PARK_EXIT_BRAKE){
+    stopMotor();
+    if((uint32_t)(millis()-stateEnteredAt)>=comp.exitMotorStopMs){parkingExitStage++;setMissionState(PARK_EXIT_SETTLE);}return;
+  }
+}
+
+bool v71IntersectionPreemptState(){
+  switch(state){
+    case CORRIDOR:
+    case PILLAR_CLASSIFY:
+    case PILLAR_CLOSE_BACKUP:
+    case PILLAR_CLOSE_BRAKE:
+    case PILLAR_RESCAN:
+    case PILLAR_OUT:
+    case PILLAR_PASS:
+    case PILLAR_RETURN:
+    case FAR_PILLAR_OUT:
+    case FAR_PILLAR_STRAIGHT:
+    case FAR_PILLAR_RETURN:
+    case WALL_TAKEOVER:
+    case FRONT_ESCAPE_BACKUP:
+    case FRONT_ESCAPE_ALIGN_FORWARD:
+    case STUCK_BACKUP:
+    case STUCK_BRAKE:
+    case STUCK_FORWARD:
+    case STUCK_REJOIN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool v807pPillarAvoidanceOwnsMotion(){
+  switch(state){
+    case PILLAR_CLASSIFY:
+    case PILLAR_CLOSE_BACKUP:
+    case PILLAR_CLOSE_BRAKE:
+    case PILLAR_RESCAN:
+    case PILLAR_OUT:
+    case PILLAR_PASS:
+    case PILLAR_RETURN:
+    case FAR_PILLAR_OUT:
+    case FAR_PILLAR_STRAIGHT:
+    case FAR_PILLAR_RETURN:
+    case WALL_TAKEOVER:
+      return true;
+
+    case STUCK_BACKUP:
+    case STUCK_BRAKE:
+    case STUCK_FORWARD:
+    case STUCK_REJOIN:
+      return recoverySourceState==PILLAR_OUT ||
+             recoverySourceState==PILLAR_PASS ||
+             recoverySourceState==PILLAR_RETURN ||
+             recoverySourceState==FAR_PILLAR_OUT ||
+             recoverySourceState==FAR_PILLAR_STRAIGHT ||
+             recoverySourceState==FAR_PILLAR_RETURN ||
+             recoverySourceState==WALL_TAKEOVER;
+
+    case FRONT_ESCAPE_BACKUP:
+    case FRONT_ESCAPE_ALIGN_FORWARD:
+      return isPillarMotionState(frontEscapeReturnState);
+
+    default:
+      return false;
+  }
+}
+
+void v71ObservePillarMemoryOnly(const CameraObservation &cs){
+
+  if(!courseMemoryEnabled || missionMode!=MODE_PILLARS)return;
+  if(cs.pillarColor!=PILLAR_RED && cs.pillarColor!=PILLAR_GREEN)return;
+  if(!cs.pillarTime || (uint32_t)(millis()-cs.pillarTime)>comp.cameraFreshMs)return;
+  if(cs.pillarH<=0)return;
+
+  float z=pillarDistance(cs.pillarColor,cs.pillarH);
+  float side=999.0f;
+  if(isfinite(z) && z>0.0f && z<300.0f)side=p72CorrectedPillarSide(z,cs.pillarX,yaw,yawTarget);
+
+  updateCourseMemoryObservation(true,
+                                cs.pillarColor,
+                                cs.pillarH,cs.pillarW,
+                                cs.pillarY,cs.pillarBottom,
+                                z,side);
+}
+
+void v71CancelAvoidanceForIntersection(int seenDir,const CameraObservation &cs){
+  const String oldState=String(stateText(state));
+
+  if(v807pPillarAvoidanceOwnsMotion()){
+    if(!resumeCornerAfterPillar){
+
+      v71ObservePillarMemoryOnly(cs);
+      logLine(String("CORNER_DEFERRED_UNTIL_PILLAR_DONE state=")+oldState+
+              " observed="+(seenDir>0?"BLUE":"ORANGE"));
+    }
+
+    resumeCornerAfterPillar=true;
+    allowCameraMarker=false;
+    return;
+  }
+
+  acceptIntersection(seenDir);
+}
+
+bool v71HighPriorityIntersection(){
+  if(missionMode!=MODE_PILLARS)return false;
+  if(routeDir==0 || !cornerArmed || pendingIntersection)return false;
+  if(!v71IntersectionPreemptState())return false;
+
+  CameraObservation cs=cameraSnapshot();
+
+  if(cs.markerSeq==seenCameraMarkerSeq)return false;
+  seenCameraMarkerSeq=cs.markerSeq;
+
+  if(cs.markerDir==0)return false;
+  if(!cs.markerTime || (uint32_t)(millis()-cs.markerTime)>comp.cameraFreshMs)return false;
+  if((uint32_t)(millis()-lastCameraEventAt)<comp.cameraEventCooldownMs)return false;
+
+  const bool pillarOwnsMotion=v807pPillarAvoidanceOwnsMotion();
+  v71CancelAvoidanceForIntersection(cs.markerDir,cs);
+
+  return !pillarOwnsMotion;
+}
+
+bool markerEventAvailable(CameraObservation &s){
+  s=cameraSnapshot();
+
+  if(s.markerSeq==seenCameraMarkerSeq)return false;
+  seenCameraMarkerSeq=s.markerSeq;
+
+  if(!allowCameraMarker||!cornerArmed)return false;
+  if((uint32_t)(millis()-s.markerTime)>comp.cameraFreshMs)return false;
+  if((uint32_t)(millis()-lastCameraEventAt)<comp.cameraEventCooldownMs)return false;
+
+  if(missionMode==MODE_PILLARS){
+    return s.markerDir!=0;
+  }
+
+  if(s.markerArea<comp.intersectionMinArea ||
+     s.markerY<comp.intersectionMinCenterY)return false;
+
+  return s.markerDir!=0;
+}
+
+void acceptIntersection(int seenDir){
+  if(missionMode==MODE_OPEN && routeDir==0){
+    routeDir=seenDir;
+    logLine(routeDir>0?"OPEN_DIRECTION BLUE_LEFT":"OPEN_DIRECTION ORANGE_RIGHT");
+  }
+  if(routeDir==0)return;
+
+  stopStuckMonitor();
+  resumeCornerAfterPillar=false;
+  resetP53ConfirmRuntime();
+  allowPillarEvents=(missionMode==MODE_PILLARS);
+
+  pendingIntersection=true;
+  pendingIntersectionAt=millis();
+  approachStartTicks=encoderTicks;
+  configureLearnedCornerPlan();
+  allowCameraMarker=false;
+  clearMarkerFrames=0;
+
+  setMissionState(APPROACH_CORNER);
+  logLine(String("V71_INTERSECTION_LATCHED observed=")+(seenDir>0?"BLUE":"ORANGE")+
+          " route="+(routeDir>0?"BLUE":"ORANGE")+
+          " waitingFront<="+String(missionMode==MODE_PILLARS?comp.pillarsFrontGateCm:comp.openFrontGateCm,1));
+}
+
+void serviceCornerRearm(){
+  const uint32_t now=millis();
+  const float d=traveledCm(lastCornerTicks);
+  CameraObservation s=cameraSnapshot();
+
+  const bool cooldown=(uint32_t)(now-lastCameraEventAt)>=comp.cameraEventCooldownMs;
+  const bool oldMarkerStillFresh=
+      s.markerTime && (uint32_t)(now-s.markerTime)<=comp.cameraFreshMs;
+
+  if(missionMode==MODE_PILLARS){
+
+    if(!cornerArmed &&
+       cooldown &&
+       d>=10.0f &&
+       !oldMarkerStillFresh){
+      clearCameraEvents();
+      cornerArmed=true;
+      allowCameraMarker=true;
+      clearMarkerFrames=0;
+      logLine(String("CORNER_CAMERA_REARMED_PILLARS travel=")+String(d,1)+
+              " oldMarkerAge="+String(s.markerTime?(uint32_t)(now-s.markerTime):999999UL));
+    }
+    return;
+  }
+
+  if(cornerArmed)return;
+
+  if(s.frameSeq!=seenFrameSeq){
+    seenFrameSeq=s.frameSeq;
+    const bool markerFresh=s.markerTime &&
+        (uint32_t)(now-s.markerTime)<=comp.cameraFreshMs;
+    if(markerFresh)clearMarkerFrames=0;
+    else if(clearMarkerFrames<255)clearMarkerFrames++;
+  }
+
+  const bool clearOK=clearMarkerFrames>=comp.cameraClearFrames;
+  if(d>=comp.rearmForceTravelCm ||
+     (d>=comp.rearmMinTravelCm&&cooldown&&clearOK)){
+    cornerArmed=true;
+    allowCameraMarker=true;
+    logLine(String("CORNER_REARMED travel=")+String(d,1)+
+            " clearFrames="+String(clearMarkerFrames));
+  }
+}
+
+bool cornerGeometryReady(bool fallback){
+  if(!frontFresh180()||!turnSideFresh180())return false;
+  float frontGate=missionMode==MODE_OPEN?comp.openFrontGateCm:comp.pillarsFrontGateCm;
+  float sideNeed=fallback?comp.fallbackSideCm:comp.sideGateCm;
+  return frontCm<=frontGate && turnSideDistance()>=sideNeed;
+}
+
+bool pillarsCornerSafetyGeometryReady(){
+  if(missionMode!=MODE_PILLARS || routeDir==0 || !cornerArmed)return false;
+  if(!frontFresh180() || !turnSideFresh180())return false;
+
+  const float travel=traveledCm(lastCornerTicks);
+  if(travel<PILLARS_CORNER_SAFETY_MIN_TRAVEL_CM)return false;
+
+  return frontCm<=PILLARS_CORNER_SAFETY_FRONT_CM &&
+         turnSideDistance()>=PILLARS_CORNER_SAFETY_SIDE_OPEN_CM;
+}
+
+bool confirmPillarsCornerSafetyGeometry(){
+  if(!pillarsCornerSafetyGeometryReady()){
+    cornerSafetyConfirmCount=0;
+    cornerSafetyLastFrontSeq=frontSeq;
+    cornerSafetyLastSideSeq=(routeDir>0?leftSeq:rightSeq);
+    return false;
+  }
+
+  const uint32_t sideSeqNow=(routeDir>0?leftSeq:rightSeq);
+
+  if(frontSeq!=cornerSafetyLastFrontSeq &&
+     sideSeqNow!=cornerSafetyLastSideSeq){
+    cornerSafetyLastFrontSeq=frontSeq;
+    cornerSafetyLastSideSeq=sideSeqNow;
+    if(cornerSafetyConfirmCount<255)cornerSafetyConfirmCount++;
+
+    logLine(String("P61_CORNER_GEOMETRY_CONFIRM ")+
+            String(cornerSafetyConfirmCount)+"/"+
+            String(PILLARS_CORNER_SAFETY_CONFIRM)+
+            " travel="+String(traveledCm(lastCornerTicks),1)+
+            " front="+String(frontCm,1)+
+            " side="+String(turnSideDistance(),1));
+  }
+
+  return cornerSafetyConfirmCount>=PILLARS_CORNER_SAFETY_CONFIRM;
+}
+
+bool pillarBasicThreshold(int c,int area,int heightPx,int bottomY,float z);
+bool pillarFarThreshold(int area,int heightPx,int bottomY,float z,float intrusion,int c);
+void beginNormalPillarFromRescan(int visible,int pillarHeightPx,int pillarCenterX);
+
+bool pillarBasicThreshold(int c,int area,int heightPx,int bottomY,float z){
+  if(c==PILLAR_RED)return z<=comp.redMaxDistanceCm&&area>=comp.redMinArea&&heightPx>=comp.redMinHeightPx&&bottomY>=comp.redMinBottomY;
+  return z<=comp.greenMaxDistanceCm&&area>=comp.greenMinArea&&heightPx>=comp.greenMinHeightPx&&bottomY>=comp.greenMinBottomY;
+}
+
+bool pillarFarThreshold(int area,int heightPx,int bottomY,float z,float intrusion,int c){
+  if(z<comp.farMinCm||z>comp.farMaxCm||area<comp.farMinArea||heightPx<comp.farMinHeightPx||bottomY<comp.farMinBottomY||intrusion<comp.farMinIntrusionCm)return false;
+  if(!frontFresh()||frontCm<comp.farFrontMinCm)return false;
+  bool avoidRight=pillarAvoidYawDirForColor(c)<0;
+  bool sf=sideFresh(avoidRight?false:true);
+  float side=avoidRight?rightCm:leftCm;
+  return sf&&side>=comp.farAvoidSideMinCm;
+}
+
+bool processPillarCandidate(bool duringCornerApproach=false){
+  if(missionMode!=MODE_PILLARS || !allowPillarEvents)return false;
+
+  if(pendingIntersection && !duringCornerApproach)return false;
+
+  const uint32_t now=millis();
+  CameraObservation s=cameraSnapshot();
+
+  const bool postCornerForce=
+      postCornerPillarScanActive && state==CORRIDOR;
+
+  if(!postCornerForce &&
+     p53LastAcceptedAt && (uint32_t)(now-p53LastAcceptedAt)<p53CooldownMs){
+    resetP53ConfirmRuntime();
+    return false;
+  }
+
+  const bool fresh=s.pillarTime && (uint32_t)(now-s.pillarTime)<=comp.cameraFreshMs;
+  const bool mapped=(s.pillarColor==PILLAR_RED || s.pillarColor==PILLAR_GREEN);
+  const bool cameraBlockValid=s.pillarArea>0 && s.pillarH>0 && s.pillarW>0;
+  const bool bigEnough=postCornerForce
+                         ? cameraBlockValid
+                         : (s.pillarArea>=(int)p53MinArea &&
+                            s.pillarH>=(int)p53MinHeightPx);
+
+  float p55CameraDistanceCm=999.0f;
+  uint8_t p55HeightMm=100,p55SamplesUsed=0;
+  float p55HeightConfidence=0.0f,p55HeightScore=999.0f;
+  if(fresh && mapped && s.pillarH>0){
+    if(comp.surpriseRuleEnabled){
+      classifyLivePillarHeight(s.pillarColor,
+                               s.pillarH,s.pillarW,s.pillarY,s.pillarBottom,
+                               p55HeightMm,p55CameraDistanceCm,
+                               p55HeightConfidence,p55HeightScore,p55SamplesUsed);
+    }else{
+
+      p55HeightMm=100;
+      p55CameraDistanceCm=pillarDistanceForHeight(s.pillarColor,100,s.pillarH);
+      p55HeightConfidence=1.0f;
+      p55HeightScore=0.0f;
+      p55SamplesUsed=0;
+    }
+  }
+  const bool distanceOK=postCornerForce ||
+                        !p53DistanceGateEnabled ||
+                        (isfinite(p55CameraDistanceCm) && p55CameraDistanceCm>0.0f &&
+                         p55CameraDistanceCm<=p53MaxDetectDistanceCm);
+
+  float p60PillarSideCm=999.0f;
+  float p60PathIntrusionCm=-999.0f;
+  bool p60PathThreat=false;
+  if(fresh && mapped && isfinite(p55CameraDistanceCm) &&
+     p55CameraDistanceCm>0.0f && p55CameraDistanceCm<300.0f){
+    p60PillarSideCm=p72CorrectedPillarSide(p55CameraDistanceCm,s.pillarX,yaw,yawTarget);
+    p60PathIntrusionCm=pathIntrusionFor(p60PillarSideCm,comp.normalPathHalfWidthCm);
+    p60PathThreat=p60PathIntrusionCm>=comp.minPathIntrusionCm;
+  }
+
+  updateCourseMemoryObservation(fresh&&mapped,
+                                s.pillarColor,s.pillarH,s.pillarW,s.pillarY,s.pillarBottom,
+                                p55CameraDistanceCm,p60PillarSideCm);
+
+  if(fresh && mapped && bigEnough && !distanceOK){
+    resetP53ConfirmRuntime();
+    if(s.pillarSeq!=seenPillarSeq){
+      seenPillarSeq=s.pillarSeq;      logLine(String("F H=")+String(p55HeightMm)+" Z="+String(p55CameraDistanceCm,1));
+    }
+    return false;
+  }
+
+  if(fresh && mapped && bigEnough && distanceOK){
+    p53LastVisualAt=now;
+
+    if(s.pillarSeq!=seenPillarSeq){
+      seenPillarSeq=s.pillarSeq;
+
+      if(p53ConfirmColor!=s.pillarColor ||
+         abs(s.pillarX-p53ConfirmX)>120 ||
+         (uint32_t)(now-p53ConfirmAt)>700UL){
+
+        p53ConfirmColor=s.pillarColor;
+        p53ConfirmCount=0;
+        p53ConfirmStartedAt=now;
+        p53SizeVotes50=0;p53SizeVotes100=0;p53SizeVotes150=0;
+      }
+
+      if(p53ConfirmCount<255)p53ConfirmCount++;
+      if(!comp.surpriseRuleEnabled){
+        if(p53SizeVotes100<255)p53SizeVotes100++;
+      }else if(p55HeightMm==50 && p53SizeVotes50<255)p53SizeVotes50++;
+      else if(p55HeightMm==150 && p53SizeVotes150<255)p53SizeVotes150++;
+      else if(p53SizeVotes100<255)p53SizeVotes100++;
+
+      p53ConfirmX=s.pillarX;
+      p53ConfirmAt=now;
+    }
+
+    const uint8_t p53RequiredStableFrames=max((uint8_t)3,p53ConfirmFrames);
+    const bool p53SizeTimeReady=
+        !comp.surpriseRuleEnabled ||
+        p53SizeConfirmMs==0 ||
+        (p53ConfirmStartedAt &&
+         (uint32_t)(now-p53ConfirmStartedAt)>=p53SizeConfirmMs);
+
+    if(p53ConfirmCount<p53RequiredStableFrames || !p53SizeTimeReady){
+      writeSteering(0,true);
+      steerSource=postCornerForce?"PC_SCAN_SIZE":"SC";
+      if(postCornerForce)stopMotor();
+      else commandMotor(p53DetectPwm,"SCP");
+      return true;
+    }
+
+    if(!comp.surpriseRuleEnabled){
+      p53ConfirmHeightMm=100;
+    }else if(p53SizeVotes50>=p53SizeVotes100 && p53SizeVotes50>=p53SizeVotes150)
+      p53ConfirmHeightMm=50;
+    else if(p53SizeVotes150>=p53SizeVotes100)
+      p53ConfirmHeightMm=150;
+    else
+      p53ConfirmHeightMm=100;
+
+    p55HeightMm=p53ConfirmHeightMm;
+    p55CameraDistanceCm=pillarDistanceForHeight(s.pillarColor,p55HeightMm,s.pillarH);
+
+    if(!postCornerForce && p53DistanceGateEnabled &&
+       (!isfinite(p55CameraDistanceCm) || p55CameraDistanceCm<=0.0f ||
+        p55CameraDistanceCm>p53MaxDetectDistanceCm)){
+      resetP53ConfirmRuntime();
+      return false;
+    }
+
+    if(postCornerForce &&
+       (!isfinite(p55CameraDistanceCm) || p55CameraDistanceCm<=0.0f)){
+
+      p55CameraDistanceCm=max(20.0f,min(120.0f,(float)p53MaxDetectDistanceCm));
+    }
+
+    p60PillarSideCm=p72CorrectedPillarSide(p55CameraDistanceCm,s.pillarX,yaw,yawTarget);
+    p60PathIntrusionCm=pathIntrusionFor(p60PillarSideCm,comp.normalPathHalfWidthCm);
+    p60PathThreat=p60PathIntrusionCm>=comp.minPathIntrusionCm;
+
+    int visible=s.pillarColor;
+    int logicVisible=visible;
+    int effective=visible;
+    uint8_t heightMm=p53ConfirmHeightMm?p53ConfirmHeightMm:p55HeightMm;
+    float confidence=0.0f;
+
+    if(!comp.surpriseRuleEnabled){
+
+      logicVisible=visible;
+      effective=visible;
+      heightMm=100;
+      confidence=1.0f;
+    }else if(courseMemoryEnabled){
+      resolveCoursePillarLogic(visible,s.pillarH,s.pillarW,s.pillarY,s.pillarBottom,
+                               p60PillarSideCm,logicVisible,heightMm,confidence);
+      heightMm=p53ConfirmHeightMm?p53ConfirmHeightMm:heightMm;
+      effective=courseEffectiveColor(visible,heightMm);
+    }else{
+      classifySurprise(visible,s.pillarH,confidence,heightMm,effective);
+      logicVisible=visible;
+    }
+
+    visiblePillarColor=(PillarColor)logicVisible;
+    effectivePillarColor=(PillarColor)effective;
+    activePillarModified=comp.surpriseRuleEnabled &&
+                         (heightMm==50||heightMm==150);
+
+    pillarX=s.pillarX;pillarY=s.pillarY;pillarW=s.pillarW;pillarH=s.pillarH;
+    pillarArea=s.pillarArea;pillarBottom=s.pillarBottom;
+    pillarSavedCorridorYaw=yawTarget;
+    pillarAvoidDir=pillarAvoidYawDirForColor(effective);
+    pillarOutYawDeg=(effective==PILLAR_RED)?p53RedOutYawDeg:p53GreenOutYawDeg;
+
+    pillarPassTargetCm=p72DynamicPass(p55CameraDistanceCm,s.pillarX,
+                                      yaw,pillarSavedCorridorYaw,true);
+    pillarSideX=p72CorrectedSideCm;
+    pillarIntrusion=pathIntrusionFor(pillarSideX,comp.normalPathHalfWidthCm);
+
+    pillarEncounterCount++;
+    p53LastAcceptedAt=now;
+    pillarLastAcceptedAt=now;
+    postCornerPillarScanActive=false;
+    postCornerPillarScanStartedAt=0;
+    resetP53ConfirmRuntime();
+
+    if(duringCornerApproach || state==APPROACH_CORNER){
+      resumeCornerAfterPillar=true;
+      pendingIntersection=true;
+    }
+
+    allowCameraMarker=false;
+    allowPillarEvents=false;
+
+    desiredTurnYaw=pillarSavedCorridorYaw+pillarAvoidDir*pillarOutYawDeg;
+    setMissionState(PILLAR_OUT);
+    startStuckMonitor(desiredTurnYaw);
+
+    const float v75InitialOutSteer=
+        p53PdSteering(desiredTurnYaw,p53OutKp,p53OutKd,
+                      p53OutSteerMinDeg,p53OutSteerMaxDeg,0.0f);
+    writeSteering(v75InitialOutSteer,true);
+    steerSource="PO";
+    commandMotor(p53OutPwm,"PO");
+
+    logLine(String("A ")+(effective==PILLAR_RED?"R":"G")+
+            " H="+String(p55HeightMm)+
+            " Z="+String(p55CameraDistanceCm,1)+
+            " P="+String(p60PathThreat?1:0));
+    return true;
+  }
+
+  if(p53LastVisualAt && (uint32_t)(now-p53LastVisualAt)<p53CameraPriorityHoldMs){
+    writeSteering(0,true);
+    steerSource=postCornerForce?"PC_SCAN_HOLD":"PH";
+    if(postCornerForce)stopMotor();
+    else commandMotor(p53DetectPwm,"PHP");
+    return true;
+  }
+
+  resetP53ConfirmRuntime();
+  return false;
+}
+
+void beginNormalPillarFromRescan(int visible,int pillarHeightPx,int pillarCenterX){
+  int logicVisible=visible;
+  int effective=visible;
+  uint8_t heightMm=100;
+  float confidence=0.0f;
+
+  if(!comp.surpriseRuleEnabled){
+    logicVisible=visible;
+    effective=visible;
+    heightMm=100;
+    confidence=1.0f;
+  }else if(courseMemoryEnabled){
+    resolveCoursePillarLogic(visible,pillarHeightPx,pillarW,pillarY,pillarBottom,
+                             pillarSideX,logicVisible,heightMm,confidence);
+    effective=logicVisible;
+  }else{
+    classifySurprise(visible,pillarHeightPx,confidence,heightMm,effective);
+  }
+
+  visiblePillarColor=(PillarColor)logicVisible;
+  effectivePillarColor=(PillarColor)effective;
+  activePillarModified=comp.surpriseRuleEnabled &&
+                       (heightMm==50||heightMm==150);
+
+  pillarSavedCorridorYaw=yawTarget;
+  pillarAvoidDir=pillarAvoidYawDirForColor(effective);
+  pillarOutYawDeg=(effective==PILLAR_RED)?p53RedOutYawDeg:p53GreenOutYawDeg;
+
+  float rescanZ=pillarDistance(visible,pillarHeightPx);
+  pillarPassTargetCm=p72DynamicPass(rescanZ,pillarCenterX,
+                                    yaw,pillarSavedCorridorYaw,true);
+  pillarSideX=p72CorrectedSideCm;
+  pillarIntrusion=pathIntrusionFor(pillarSideX,comp.normalPathHalfWidthCm);
+
+  desiredTurnYaw=pillarSavedCorridorYaw+pillarAvoidDir*pillarOutYawDeg;
+  setMissionState(PILLAR_OUT);
+  startStuckMonitor(desiredTurnYaw);
+
+  const float v75RescanOutSteer=
+      p53PdSteering(desiredTurnYaw,p53OutKp,p53OutKd,
+                    p53OutSteerMinDeg,p53OutSteerMaxDeg,0.0f);
+  writeSteering(v75RescanOutSteer,true);
+  steerSource="RO";
+  commandMotor(p53OutPwm,"RO");
+}
+
+void completePillarManeuver(){
+  finalizeCourseTrackedObject("P_DONE");
+  postCornerPillarScanActive=false;
+  postCornerPillarScanStartedAt=0;
+  stopStuckMonitor();
+  pillarLastAcceptedAt=millis();
+  p53LastAcceptedAt=millis();
+  resetP53ConfirmRuntime();
+  p53LastVisualAt=0;
+
+  wallAvoidPausedUntil=millis()+wallAvoidPauseAfterPillarMs;
+
+  clearCameraEvents();
+  allowPillarEvents=true;
+  if(activePillarModified && modifiedTrack.confirmed && modifiedTrack.completedPassages<255){modifiedTrack.completedPassages++;logLine(String("MODIFIED_PILLAR_PASS_COMPLETED count=")+String(modifiedTrack.completedPassages));}
+  activePillarModified=false;resetSurpriseEvidence();
+
+  if(resumeCornerAfterPillar){
+
+    resumeCornerAfterPillar=false;
+    pendingIntersection=true;
+    pendingIntersectionAt=millis();
+    approachStartTicks=encoderTicks;
+    configureLearnedCornerPlan();
+    allowPillarEvents=false;
+    allowCameraMarker=false;
+    setMissionState(APPROACH_CORNER);
+    logLine("PILLAR_DONE -> SAVED_CORNER_APPROACH");
+  }else{
+    allowCameraMarker=cornerArmed;
+    setMissionState(finalApproachActive?FINAL_APPROACH:CORRIDOR);
+  }
+}
+
+void serviceCorridor(){
+  yawTarget=routeDir?gridTargetForCompletedCorners(turnCount):0.0f;
+  serviceCornerRearm();
+
+  CameraObservation s;
+  if(markerEventAvailable(s)){
+    acceptIntersection(s.markerDir);
+    return;
+  }
+
+  if(state!=CORRIDOR)return;
+
+  if(missionMode==MODE_OPEN &&
+     cornerArmed && routeDir!=0 &&
+     cornerGeometryReady(true)){
+    pendingIntersection=true;
+    allowCameraMarker=false;
+    setMissionState(APPROACH_CORNER);
+    logLine("CORNER_ULTRASONIC_FALLBACK");
+    return;
+  }
+
+  if(missionMode==MODE_OPEN &&
+     cornerArmed&&frontFresh180()&&
+     frontCm<=comp.openFrontGateCm&&
+     !pendingIntersection&&routeDir!=0){
+    writeSteering(yawSteering(yawTarget));
+    steerSource="OPEN_GATE_CONTINUE_NO_STOP";
+    commandMotor(activeApproachPwm(),"OPEN_GATE_CONTINUE_PWM");
+    return;
+  }
+
+  float wallCmd=0;uint8_t wallPwm=comp.wallPwm;
+  if(closeWallCommand(wallCmd,wallPwm,true)){
+    if(String(steerSource)!="CRITICAL_SIDE_ESCAPE")steerSource="WALL_AVOID";
+    writeSteering(wallCmd);commandMotor(wallPwm,"WALL_PWM");return;
+  }
+
+  float desired=corridorDesiredYaw();
+  steerSource="YAW_MIDPOINT";
+  writeSteering(yawSteering(desired));
+  commandMotor(activeCorridorPwm(),missionMode==MODE_PILLARS?"PILLARS_CORRIDOR_PWM":"OPEN_CORRIDOR_PWM");
+}
+
+void serviceApproachCorner(){
+
+  if(missionMode==MODE_PILLARS){
+
+    if(!pendingIntersection){
+      logLine("P63_APPROACH_WITHOUT_INTERSECTION -> CORRIDOR");
+      setMissionState(CORRIDOR);
+      return;
+    }
+
+    const bool memoryLearning=(turnCount<(int)COURSE_MEMORY_LEARNING_CORNERS);
+    const bool forceAllBackward=(comp.pillarsCornerReverse!=0);
+    const bool plannedBackward=memoryLearning || forceAllBackward;
+
+    const float selectedFrontGate=
+        forceAllBackward
+          ? FORCE_ALL_BACKWARD_FRONT_GATE_CM
+          : ((!memoryLearning && learnedCornerPlanActive)
+               ? learnedCornerPlanFrontGateCm
+               : comp.pillarsFrontGateCm);
+
+    if(frontFresh180() && frontCm<=selectedFrontGate){
+      logLine(String("V64_FRONT_GATE_MET front=")+String(frontCm,1)+
+              " gate="+String(selectedFrontGate,1)+
+              " corner="+String(turnCount+1)+
+              " direction="+String(plannedBackward?"BACKWARD":"FORWARD")+
+              " fixed30="+String(forceAllBackward?1:0)+
+              " memoryLearning="+String(memoryLearning?1:0)+
+              " memoryColor="+courseColorText(learnedCornerPlanFirstColor));
+
+      if(turnCount==11){
+        allowPillarEvents=false;
+        setMissionState(FINAL_REVERSE);
+        logLine("FINAL_12TH_CORNER_SEQUENCE_BEGIN");
+        return;
+      }
+
+      prepareCornerTurn(plannedBackward);
+      return;
+    }
+
+    float memWallSteer=0.0f;uint8_t memWallPwm=learnedCornerWallPwm;
+    if(!forceAllBackward && !memoryLearning &&
+       learnedCornerWallAssist(memWallSteer,memWallPwm)){
+      writeSteering(memWallSteer,true);
+      steerSource=learnedCornerPlanWallSide>0?"V64_LEFT_WALL_ASSIST":"V64_RIGHT_WALL_ASSIST";
+      commandMotor(memWallPwm,"V64_APPROACH_WALL_ASSIST");
+    }else{
+      writeSteering(yawSteering(yawTarget));
+      steerSource=forceAllBackward
+                    ?"W30"
+                    :"V64_INTERSECTION_LATCHED_WAIT_FRONT";
+      commandMotor(activeApproachPwm(),
+                   forceAllBackward
+                     ?"WF30"
+                     :"V64_APPROACH_WAIT_FRONT");
+    }
+    return;
+  }
+
+  if(cornerGeometryReady(false)){
+    prepareCornerTurn(false);
+    return;
+  }
+
+  if(frontFresh180()&&frontCm<=comp.openFrontGateCm){
+    writeSteering(yawSteering(yawTarget));
+    steerSource="OPEN_APPROACH_CONTINUE_NO_STOP";
+    commandMotor(activeApproachPwm(),"OPEN_APPROACH_CONTINUE_PWM");
+    return;
+  }
+
+  writeSteering(yawSteering(yawTarget));
+  steerSource="CORNER_APPROACH_YAW";
+  commandMotor(activeApproachPwm(),"OPEN_APPROACH_PWM");
+}
+
+void serviceCornerTurn(){
+
+  activeCornerReverse=(missionMode==MODE_PILLARS &&
+                       (turnCount<(int)COURSE_MEMORY_LEARNING_CORNERS ||
+                        comp.pillarsCornerReverse!=0));
+  desiredTurnYaw=gridTargetForNextCorner();
+
+  const float error=desiredTurnYaw-yaw;
+  const float rem=fabsf(error);
+  const uint32_t age=millis()-stateEnteredAt;
+  const float tol=fabsf(comp.turnToleranceDeg);
+
+  if(courseCornerTargetReached(desiredTurnYaw,routeDir,tol)){
+    stopMotor();
+    writeSteering(0,true);
+    steerSource="V70_TARGET_REACHED_EXIT_NOW";
+    logLine(String("C90 ")+String(turnCount+1)+
+            " direction="+(activeCornerReverse?"BACKWARD":"FORWARD")+
+            " actual="+String(yaw,2)+
+            " target="+String(desiredTurnYaw,2)+
+            " residual="+String(rem,2)+
+            " rate="+String(yawRate,1));
+    completeOrdinaryCorner();
+    return;
+  }
+
+  if(age>comp.turnTimeoutMs && !cornerExtendedCorrectionLogged){
+    cornerExtendedCorrectionLogged=true;
+    logLine(String("C_LONG ")+String(turnCount+1)+
+            " direction="+(activeCornerReverse?"BACKWARD":"FORWARD")+
+            " actual="+String(yaw,1)+
+            " target="+String(desiredTurnYaw,1)+
+            " residual="+String(rem,1));
+  }
+
+  const float st=progressiveTurnSteering(
+      desiredTurnYaw,
+      activeCornerReverse,
+      comp.turnMaxSteerLogicalDeg,
+      comp.turnMinSteerLogicalDeg,
+      comp.turnSlowdownRegionDeg);
+
+  const uint8_t cp=v63PreciseCornerPwm(rem);
+
+  writeSteering(st,true);
+
+  if(activeCornerReverse){
+    steerSource="V70_BACKWARD_90";
+    commandMotor(-(int)cp,"V70_CORNER_BACKWARD");
+  }else{
+    steerSource="V70_FORWARD_90";
+    commandMotor((int)cp,"V70_CORNER_FORWARD");
+  }
+}
+
+void servicePillarStates(){
+  if(state==PILLAR_CLASSIFY){
+    if((uint32_t)(millis()-stateEnteredAt)>comp.closeRescanTimeoutMs){stopForFault("PILLAR_CLASSIFICATION_TIMEOUT");return;}
+    if(processPillarCandidate(resumeCornerAfterPillar))return;
+    if(pillarFrontZ<=comp.surpriseUncertainHoldCm){stopMotor();writeSteering(0,true);return;}
+    writeSteering(yawSteering(yawTarget));commandMotor(min((int)comp.pillarsApproachPwm,150),"PILLAR_CLASSIFY_SLOW");return;
+  }
+  if(state==PILLAR_CLOSE_BACKUP){
+    if(!encoderProgressHealthy(comp.encoderNoProgressTimeoutMs)){stopForFault("CLOSE_BACKUP_ENCODER_STUCK");return;}
+    if(traveledCm(stateStartTicks)>=comp.closeBackupCm){stopMotor();writeSteering(0,true);setMissionState(PILLAR_CLOSE_BRAKE);return;}
+    writeSteering(-yawSteering(pillarSavedCorridorYaw));commandMotor(-(int)comp.closeBackupPwm,"CLOSE_BACKUP");return;
+  }
+  if(state==PILLAR_CLOSE_BRAKE){stopMotor();writeSteering(0,true);if((uint32_t)(millis()-stateEnteredAt)>=comp.closeBrakeMs){rescanStartedMs=millis();rescanConfirmCount=0;clearCameraEvents();allowPillarEvents=true;setMissionState(PILLAR_RESCAN);}return;}
+  if(state==PILLAR_RESCAN){
+    stopMotor();writeSteering(0,true);if((uint32_t)(millis()-rescanStartedMs)>comp.closeRescanTimeoutMs){stopForFault("PILLAR_RESCAN_TIMEOUT");return;}
+    CameraObservation s=cameraSnapshot();if(s.pillarSeq==seenPillarSeq)return;seenPillarSeq=s.pillarSeq;
+    if((uint32_t)(millis()-s.pillarTime)>comp.cameraFreshMs||(PillarColor)s.pillarColor!=rescanExpectedColor){rescanConfirmCount=0;return;}
+    updateSurpriseEvidence((PillarColor)s.pillarColor,s.pillarH);if(++rescanConfirmCount>=2){allowPillarEvents=false;beginNormalPillarFromRescan(s.pillarColor,s.pillarH,s.pillarX);}return;
+  }
+  if(state==PILLAR_OUT){
+    if(stuckDetected()){
+      beginStuckRecovery(PILLAR_OUT);
+      return;
+    }
+
+    const float rem=fabsf(desiredTurnYaw-yaw);
+    if(rem<=p53OutToleranceDeg || (uint32_t)(millis()-stateEnteredAt)>=p53TurnMaxMs){
+      if(rem>p53OutToleranceDeg)
+        logLine(String("OUT_FORCE ")+String(rem,1));
+      stopStuckMonitor();
+
+      writeSteering(0,false);
+      setMissionState(PILLAR_PASS);
+      logLine(String("OUT_DONE y=")+String(yaw,1)+
+              " target="+String(desiredTurnYaw,1));
+      return;
+    }
+
+    const float outSteer=p53PdSteering(desiredTurnYaw,p53OutKp,p53OutKd,
+                                       p53OutSteerMinDeg,p53OutSteerMaxDeg,0.0f);
+    writeSteering(outSteer,p53SteerImmediate!=0);
+    steerSource="P54_PILLAR_OUT_PD";
+    commandMotor(p53SmoothTurnPwm(p53OutPwm,rem),"P54_OUT_PWM");
+    return;
+  }
+
+  if(state==PILLAR_PASS){
+    if(!encoderProgressHealthy(comp.encoderNoProgressTimeoutMs)){
+      stopForFault("PILLAR_PASS_ENCODER_STUCK");
+      return;
+    }
+
+    const float passTarget=pillarPassTargetCm;
+    if(traveledCm(stateStartTicks)>=passTarget){
+      desiredTurnYaw=pillarSavedCorridorYaw;
+      setMissionState(PILLAR_RETURN);
+      startStuckMonitor(desiredTurnYaw);
+      logLine(String("PASS_DONE ")+String(traveledCm(stateStartTicks),1));
+      return;
+    }
+
+    const float smoothPassDeadband=max(2.0f,p53PassDeadbandDeg);
+    const float passSteer=p53PdSteering(desiredTurnYaw,p53PassKp,p53PassKd,
+                                        p53PassSteerMinDeg,p53PassSteerMaxDeg,smoothPassDeadband);
+    writeSteering(passSteer,p53SteerImmediate!=0);
+    steerSource="P54_PASS_PD_HOLD";
+    commandMotor(p53PassPwm,"P54_PASS_PWM");
+    return;
+  }
+
+  if(state==PILLAR_RETURN){
+
+    if(stuckDetected()){
+      logLine("YS RT");
+      beginStuckRecovery(PILLAR_RETURN);
+      return;
+    }
+
+    const float rem=fabsf(pillarSavedCorridorYaw-yaw);
+    if(rem<=p53ReturnToleranceDeg || (uint32_t)(millis()-stateEnteredAt)>=p53TurnMaxMs){
+      if(rem>p53ReturnToleranceDeg)
+        logLine(String("RET_FORCE ")+String(rem,1));
+      logLine(String("AV_DONE y=")+String(yaw,1)+
+              " corridorYaw="+String(pillarSavedCorridorYaw,1));
+
+      writeSteering(0,false);
+      completePillarManeuver();
+      return;
+    }
+
+    const float returnSteer=p53PdSteering(pillarSavedCorridorYaw,p53ReturnKp,p53ReturnKd,
+                                          p53ReturnSteerMinDeg,p53ReturnSteerMaxDeg,0.0f);
+    writeSteering(returnSteer,p53SteerImmediate!=0);
+    steerSource="P54_RETURN_PD";
+    commandMotor(p53SmoothTurnPwm(p53ReturnPwm,rem),"P54_RETURN_PWM");
+    return;
+  }
+  if(state==FAR_PILLAR_OUT){
+    if(stuckDetected()){beginStuckRecovery(FAR_PILLAR_OUT);return;}
+    float rem=fabsf(desiredTurnYaw-yaw);
+    if(rem<=max(5.0f,pillarOutToleranceDeg) || (uint32_t)(millis()-stateEnteredAt)>=pillarYawMaxMs){
+      if(rem>max(5.0f,pillarOutToleranceDeg))logLine(String("FAR_OUT_FORCE_STRAIGHT residual=")+String(rem,1));
+      stopStuckMonitor();setMissionState(FAR_PILLAR_STRAIGHT);return;
+    }
+    writeSteering(progressiveTurnSteering(desiredTurnYaw,false,comp.turnMaxSteerLogicalDeg,7.0f,35.0f));commandMotor(comp.farTurnPwm,"FAR_OUT");return;
+  }
+  if(state==FAR_PILLAR_STRAIGHT){
+    if(!encoderProgressHealthy(comp.encoderNoProgressTimeoutMs)){stopForFault("FAR_PASS_ENCODER_STUCK");return;}
+    if(traveledCm(stateStartTicks)>=comp.farStraightCm){desiredTurnYaw=pillarSavedCorridorYaw;yawReturnStartedMs=millis();setMissionState(FAR_PILLAR_RETURN);startStuckMonitor(desiredTurnYaw);return;}
+    writeSteering(yawSteering(desiredTurnYaw));commandMotor(comp.farStraightPwm,"FAR_STRAIGHT");return;
+  }
+  if(state==FAR_PILLAR_RETURN){
+
+    if(stuckDetected()){
+      logLine("YS FR");
+      beginStuckRecovery(FAR_PILLAR_RETURN);
+      return;
+    }
+    float rem=fabsf(pillarSavedCorridorYaw-yaw);
+    if(rem<=pillarReturnToleranceDeg || (uint32_t)(millis()-stateEnteredAt)>=pillarYawMaxMs){
+      if(rem>pillarReturnToleranceDeg)logLine(String("FAR_RETURN_FORCE_CORRIDOR residual=")+String(rem,1));
+      completePillarManeuver();return;
+    }
+    writeSteering(progressiveTurnSteering(pillarSavedCorridorYaw,false,comp.turnMaxSteerLogicalDeg,5.0f,30.0f));commandMotor(comp.farTurnPwm,"FAR_RETURN");return;
+  }
+  if(state==WALL_TAKEOVER){
+    if((uint32_t)(millis()-stateEnteredAt)>comp.wallTakeoverMaxMs){completePillarManeuver();return;}
+    float st=0;uint8_t p=comp.wallTakeoverPwm;bool active=closeWallCommand(st,p,true);
+    bool balanced=!active || (sideFresh(true)&&sideFresh(false)&&fabsf(leftCm-rightCm)<5.0f);
+    if(balanced){if(!wallReleaseGoodSince)wallReleaseGoodSince=millis();if((uint32_t)(millis()-wallReleaseGoodSince)>=comp.wallReleaseConfirmMs){completePillarManeuver();return;}}
+    else wallReleaseGoodSince=0;
+    writeSteering(active?st:yawSteering(pillarSavedCorridorYaw));commandMotor(comp.wallTakeoverPwm,"WALL_TAKEOVER");return;
+  }
+}
+
+void finishStuckRejoin(){
+  writeSteering(0,true);
+  pillarLastAcceptedAt=millis();
+  clearCameraEvents();
+  stuckRecoveries=0;
+
+  if(resumeCornerAfterPillar){
+    allowPillarEvents=false;
+    allowCameraMarker=false;
+    pendingIntersection=true;
+    setMissionState(APPROACH_CORNER);
+    logLine("STUCK_REJOIN_COMPLETE -> APPROACH_CORNER");
+    return;
+  }
+
+  allowPillarEvents=true;
+  allowCameraMarker=cornerArmed;
+  setMissionState(finalApproachActive?FINAL_APPROACH:CORRIDOR);
+  logLine(String("STUCK_REJOIN_COMPLETE -> ")+(finalApproachActive?"FINAL_APPROACH":"CORRIDOR"));
+}
+
+void resumeInterruptedPillarStateAfterRecovery(){
+  stopMotor();
+  writeSteering(0,true);
+  resetYawSteeringFilter();
+  resetExactStuckRuntime();
+
+  if(globalWallStuckRecoveryActive){
+    RunState resume=globalWallResumeState;
+    globalWallStuckRecoveryActive=false;
+    v74ResetGlobalYawStuckMonitor();
+
+    if(resume==CORNER){
+      desiredTurnYaw=stuckInterruptedYawTarget;
+      resetYawSteeringFilter();
+      setMissionState(CORNER);
+      logLine("V73_GLOBAL_STUCK_RESUME_CORNER");
+      return;
+    }
+
+    if(resume==APPROACH_CORNER){
+      resetYawSteeringFilter();
+      setMissionState(APPROACH_CORNER);
+      logLine("V73_GLOBAL_STUCK_RESUME_APPROACH");
+      return;
+    }
+
+    if(resume==OPEN_FINAL_FORWARD){
+      resetYawSteeringFilter();
+      setMissionState(OPEN_FINAL_FORWARD);
+      logLine("V73_GLOBAL_STUCK_RESUME_OPEN_FINAL");
+      return;
+    }
+
+    if(resume==FINAL_APPROACH){
+      resetYawSteeringFilter();
+      setMissionState(FINAL_APPROACH);
+      logLine("V73_GLOBAL_STUCK_RESUME_FINAL_APPROACH");
+      return;
+    }
+
+    resetYawSteeringFilter();
+    setMissionState(CORRIDOR);
+    logLine("V73_GLOBAL_STUCK_RESUME_CORRIDOR");
+    return;
+  }
+
+  if(recoverySourceState==PILLAR_OUT){
+    desiredTurnYaw=stuckInterruptedYawTarget;
+    setMissionState(PILLAR_OUT);
+    startStuckMonitor(desiredTurnYaw);
+    return;
+  }
+
+  if(recoverySourceState==FAR_PILLAR_OUT){
+    desiredTurnYaw=stuckInterruptedYawTarget;
+    setMissionState(FAR_PILLAR_OUT);
+    startStuckMonitor(desiredTurnYaw);
+    return;
+  }
+
+  desiredTurnYaw=pillarSavedCorridorYaw;
+
+  if(recoverySourceState==FAR_PILLAR_RETURN){
+    setMissionState(FAR_PILLAR_RETURN);
+    startStuckMonitor(desiredTurnYaw);
+    logLine(String("V71_STUCK_RECOVERY_SUCCESS -> RESUME_FAR_PILLAR_RETURN target=")+String(desiredTurnYaw,1));
+    return;
+  }
+
+  setMissionState(PILLAR_RETURN);
+  startStuckMonitor(desiredTurnYaw);
+  logLine(String("V71_STUCK_RECOVERY_SUCCESS -> RESUME_PILLAR_RETURN target=")+String(desiredTurnYaw,1));
+}
+
+void serviceStuckRecovery(){
+  if(state==STUCK_BACKUP){
+    if((uint32_t)(millis()-stateEnteredAt)>stuckBackupMaxMs){
+      stopForFault("STUCK_BACKUP_16S_TIMEOUT");return;
+    }
+
+    if(traveledCm(stateStartTicks)>=comp.stuckReverseCm){
+      stopMotor();writeStuckRecoveryCenter();setMissionState(STUCK_BRAKE);return;
+    }
+
+    writeStuckRecoveryCenter();
+    commandMotor(-(int)comp.stuckReversePwm,"STUCK_BACKUP_CENTERED");
+    return;
+  }
+
+  if(state==STUCK_BRAKE){
+    stopMotor();writeStuckRecoveryCenter();
+    if((uint32_t)(millis()-stateEnteredAt)>=comp.stuckBrakeMs){
+      desiredTurnYaw=stuckRecoveryYawTarget;
+      resetYawSteeringFilter();
+      resetExactStuckRuntime();
+      lastEncoderProgressTicks=encoderTicks;
+      lastEncoderProgressMs=millis();
+      setMissionState(STUCK_FORWARD);
+      logLine(String("STUCK_FORWARD_BEGIN corridorYaw=")+String(stuckRecoveryYawTarget,1));
+    }
+    return;
+  }
+
+  if(state==STUCK_FORWARD){
+
+    const uint32_t age=millis()-stateEnteredAt;
+    const float traveled=traveledCm(stateStartTicks);
+    const float absError=fabsf(stuckRecoveryYawTarget-yaw);
+
+    if(traveled>comp.stuckForwardMaxCm){
+      stopForFault("STUCK_FORWARD_OVER_120CM");return;
+    }
+    if(age>comp.stuckReturnMaxMs){
+      stopForFault("STUCK_FORWARD_OVER_30S");return;
+    }
+
+    if(absError<=comp.stuckCompleteToleranceDeg){
+      logLine(String("STUCK_RECOVERY_ALIGNED error=")+String(absError,2)+
+              " traveled="+String(traveled,1)+" timeMs="+String(age));
+      resumeInterruptedPillarStateAfterRecovery();
+      return;
+    }
+
+    const bool lf=stuckSideFresh950(true);
+    const bool rf=stuckSideFresh950(false);
+    if(lf||rf)stuckSideLastValidMs=millis();
+
+    if(age<stuckYawPriorityMs){
+      const bool leftCritical=lf && leftCm<=stuckSideEmergencyStopCm;
+      const bool rightCritical=rf && rightCm<=stuckSideEmergencyStopCm;
+      if(leftCritical||rightCritical){
+        stopMotor();
+        const float emergencySteer=leftCritical && (!rightCritical||leftCm<=rightCm)
+                                   ? +stuckWallTakeoverSteerDeg
+                                   : -stuckWallTakeoverSteerDeg;
+        writeSteering(emergencySteer);
+        steerSource="STUCK_SIDE_7CM_HOLD";
+        return;
+      }
+    }else{
+      const bool leftNear=lf && leftCm<=stuckWallTakeoverTriggerCm;
+      const bool rightNear=rf && rightCm<=stuckWallTakeoverTriggerCm;
+      const bool nearWall=leftNear||rightNear;
+
+      if(nearWall && !stuckWallTakeoverActive){
+        stuckWallTakeoverActive=true;
+        stuckWallTakeoverStartedMs=millis();
+        stuckWallClearSince=0;
+        stuckSideLastValidMs=millis();
+        logLine(String("STUCK_WALL_TAKEOVER_BEGIN side=")+
+                (leftNear&&rightNear?"BOTH":leftNear?"LEFT":"RIGHT"));
+      }
+
+      if(stuckWallTakeoverActive){
+        if(!lf && !rf){
+          if(!stuckSideLastValidMs)stuckSideLastValidMs=millis();
+          if((uint32_t)(millis()-stuckSideLastValidMs)>stuckSideDataLostFaultMs){
+            stopForFault("STUCK_WALL_TAKEOVER_SIDE_DATA_LOST");return;
+          }
+        }else{
+          stuckSideLastValidMs=millis();
+        }
+
+        if((uint32_t)(millis()-stuckWallTakeoverStartedMs)>=stuckWallTakeoverMaxMs){
+          stuckWallTakeoverActive=false;
+          stuckWallClearSince=0;
+          logLine("STUCK_WALL_TAKEOVER_MAX_TIME -> RETURN_YAW_CONTROL");
+        }else{
+          const bool lNow=lf && leftCm<=stuckWallTakeoverTriggerCm;
+          const bool rNow=rf && rightCm<=stuckWallTakeoverTriggerCm;
+
+          if(!lNow && !rNow){
+            if(!stuckWallClearSince)stuckWallClearSince=millis();
+            if((uint32_t)(millis()-stuckWallClearSince)>=comp.wallReleaseConfirmMs){
+              stuckWallTakeoverActive=false;
+              stuckWallClearSince=0;
+              logLine("STUCK_WALL_TAKEOVER_RELEASED");
+            }
+          }else{
+            stuckWallClearSince=0;
+            bool steerRight=lNow && (!rNow || leftCm<=rightCm);
+            float d=steerRight?leftCm:rightCm;
+            float span=max(1.0f,stuckWallTakeoverTriggerCm-stuckSideEmergencyStopCm);
+            float ratio=constrain((stuckWallTakeoverTriggerCm-d)/span,0.0f,1.0f);
+            float mag=stuckWallTakeoverSteerDeg*max(0.25f,ratio);
+            writeSteering((steerRight?+1.0f:-1.0f)*mag);
+            steerSource="STUCK_WALL_TAKEOVER";
+            commandMotor(stuckWallTakeoverPwm,"STUCK_WALL_TAKEOVER_PWM");
+            return;
+          }
+        }
+      }
+    }
+
+    const float cmd=progressiveTurnSteering(stuckRecoveryYawTarget,false,
+                                            comp.stuckSteerLogicalDeg,5.0f,
+                                            stuckSlowdownErrorDeg);
+    writeSteering(cmd);
+    const int pwm=absError<stuckSlowdownErrorDeg
+                  ? comp.stuckForwardNearPwm
+                  : comp.stuckForwardMaxPwm;
+    steerSource="STUCK_FORWARD_YAW_RECOVERY";
+    commandMotor(pwm,"STUCK_FORWARD");
+    return;
+  }
+
+  if(state==STUCK_REJOIN){
+
+    resumeInterruptedPillarStateAfterRecovery();
+    return;
+  }
+}
+
+void serviceOpenFinal(){
+  if((uint32_t)(millis()-stateEnteredAt)<comp.openFinalDeferMs){if(frontFresh()&&frontCm<=frontEmergencyTriggerCm){beginFrontEmergencyBackup("OPEN_FINAL_COLLISION_GUARD");return;}writeSteering(yawSteering(yawTarget));commandMotor(comp.openFinalPwm,"OPEN_FINAL_DEFER");return;}
+  if(frontFresh()&&frontCm<=comp.openFinalFrontStopCm){finishRace();return;}
+  if(frontFresh()&&frontCm<=frontEmergencyTriggerCm){beginFrontEmergencyBackup("OPEN_FINAL_COLLISION_GUARD");return;}
+  writeSteering(yawSteering(yawTarget));commandMotor(comp.openFinalPwm,"OPEN_FINAL");
+}
+
+void servicePillarsFinal(){
+  if(state==FINAL_REVERSE){
+    if(!encoderProgressHealthy(comp.encoderNoProgressTimeoutMs)){stopForFault("FINAL_REVERSE_ENCODER");return;}
+    if(traveledCm(stateStartTicks)>=comp.finalReverseCm){desiredTurnYaw=gridTargetForNextCorner();activeCornerReverse=true;setMissionState(FINAL_CORNER);return;}
+    writeSteering(-yawSteering(yawTarget));commandMotor(-(int)comp.finalReversePwm,"FINAL_REVERSE");return;
+  }
+  if(state==FINAL_CORNER){
+    if((uint32_t)(millis()-stateEnteredAt)>comp.turnTimeoutMs){stopForFault("FINAL_CORNER_TIMEOUT");return;}
+    float rem=fabsf(desiredTurnYaw-yaw);
+    if(courseCornerTargetReached(desiredTurnYaw,routeDir,comp.finalCornerToleranceDeg)){
+      turnCount=12;yawTarget=gridTargetForCompletedCorners(turnCount);
+      stopMotor();writeSteering(0,true);activeCornerReverse=false;
+      logLine(String("V66_FINAL_CORNER_DIRECT_COMPLETE actual=")+String(yaw,2)+
+              " target="+String(desiredTurnYaw,2)+" residual="+String(rem,2));
+      setMissionState(FINAL_REVERSE_CENTER);return;
+    }
+    writeSteering(progressiveTurnSteering(desiredTurnYaw,true,comp.finalCornerMaxSteerLogicalDeg,comp.finalCornerMinSteerLogicalDeg,30.0f));
+    commandMotor(-(int)comp.finalCornerPwm,"FINAL_CORNER");return;
+  }
+  if(state==FINAL_REVERSE_CENTER){
+    if((uint32_t)(millis()-stateEnteredAt)>=comp.finalReverseCenterMs){finalApproachYaw=yawTarget;finalApproachTargetCm=routeDir>0?comp.finalBlueApproachCm:routeDir<0?comp.finalOrangeApproachCm:comp.finalFallbackApproachCm;finalApproachProgressCm=0;finalProgressLastTicks=encoderTicks;finalApproachActive=true;allowPillarEvents=true;setMissionState(FINAL_APPROACH);return;}
+    writeSteering(-yawSteering(yawTarget));commandMotor(-(int)comp.finalReverseCenterPwm,"FINAL_REVERSE_CENTER");return;
+  }
+  if(state==FINAL_APPROACH){
+    if(!encoderProgressHealthy(comp.encoderNoProgressTimeoutMs)){stopForFault("FINAL_APPROACH_ENCODER_STUCK");return;}if(processPillarCandidate(false))return;
+    if(finalApproachProgressCm>=finalApproachTargetCm){finalApproachActive=false;desiredTurnYaw=yawTarget-routeDir*comp.parkingEntryAngleDeg;setMissionState(PARKING_TURN);return;}
+    float st=0;uint8_t p=comp.wallPwm;if(closeWallCommand(st,p,true)){writeSteering(st);commandMotor(p,"FINAL_WALL");return;}
+    writeSteering(yawSteering(corridorDesiredYaw()));commandMotor(comp.finalApproachPwm,"FINAL_APPROACH");return;
+  }
+  if(state==PARKING_TURN){
+
+    if((uint32_t)(millis()-stateEnteredAt)>comp.turnTimeoutMs){stopForFault("PARKING_TURN_TIMEOUT");return;}
+    float rem=fabsf(desiredTurnYaw-yaw);
+    const int parkingYawDir=-routeDir;
+    if(courseCornerTargetReached(desiredTurnYaw,parkingYawDir,comp.parkingTurnToleranceDeg)){
+      yawTarget=desiredTurnYaw;stopMotor();writeSteering(0,true);
+      logLine(String("PF y=")+String(yaw,2)+
+              " target="+String(desiredTurnYaw,2)+" residual="+String(rem,2));
+      setMissionState(PARKING_FORWARD);return;
+    }
+    writeSteering(progressiveTurnSteering(desiredTurnYaw,false,
+                  comp.turnMaxSteerLogicalDeg,
+                  comp.turnMinSteerLogicalDeg,
+                  comp.turnSlowdownRegionDeg));
+    commandMotor((int)comp.parkingTurnPwm,"V80_PARKING_TURN_FORWARD");return;
+  }
+  if(state==PARKING_FORWARD){
+    if(frontFresh()&&frontCm<=comp.parkingFrontStopCm){finishRace();return;}
+
+    if(!frontFresh()){
+      if(!frontNoEchoLogged){
+        frontNoEchoLogged=true;
+        logLine(String("PARKING_FRONT_NO_ECHO_HOLD validAgeMs=")+
+                String(frontValidAgeMs())+
+                " invalidStreak="+String(frontInvalidStreak));
+      }
+      stopMotor();
+      writeSteering(0,true);
+      return;
+    }
+
+    writeSteering(yawSteering(yawTarget));
+    commandMotor(comp.pillarsNormalPwm,"PARKING_FORWARD");
+    return;
+  }
+}
+
+void advanceMotion(){
+  if(state==IDLE||state==FINISHED||state==FAULT){stopMotor();return;}
+  if(state==MANUAL){
+
+    if(manualSpeed>0&&frontFresh()&&frontCm<=IMMEDIATE_FRONT_STOP_CM){
+      manualSpeed=0;stopMotor();writeSteering(0,true);
+      steerSource="MANUAL_FRONT_COLLISION_HOLD";
+      return;
+    }
+
+    if(millis()-manualLast>MANUAL_DEADMAN_MS){
+      manualSpeed=0;manualSteering=0;stopMotor();writeSteering(0,true);return;
+    }
+
+    writeSteering(manualSteering);
+    commandMotor(manualSpeed,"MANUAL_VECTOR");
+    return;
+  }
+  if(!yawFresh()){stopForFault("IMU_STALE");return;}
+  updateFinalProjectedProgress();
+
+  if(state==CORRIDOR && missionMode==MODE_PILLARS && postCornerPillarScanActive){
+    stopMotor();
+    writeSteering(0,true);
+    steerSource="PC_SCAN";
+
+    if(processPillarCandidate(false))return;
+
+    if((uint32_t)(millis()-postCornerPillarScanStartedAt)
+       <POST_CORNER_FIRST_PILLAR_SCAN_MS){
+      return;
+    }
+
+    postCornerPillarScanActive=false;
+    postCornerPillarScanStartedAt=0;
+    p53LastVisualAt=0;
+    resetP53ConfirmRuntime();
+  }
+
+  if(state==CORRIDOR && missionMode==MODE_PILLARS){
+    if(processPillarCandidate(false))return;
+  }
+
+  if(state==APPROACH_CORNER && missionMode==MODE_PILLARS){
+    if(processPillarCandidate(true))return;
+  }
+
+  if(v71HighPriorityIntersection())return;
+
+  if(v74GlobalYawStuckDetected()){
+    v74BeginGlobalYawStuckRecovery();
+    return;
+  }
+
+  const bool frontNavState=
+      (state==CORRIDOR||state==APPROACH_CORNER||state==PILLAR_CLASSIFY||
+       state==PILLAR_PASS||state==FINAL_APPROACH||state==OPEN_FINAL_FORWARD);
+
+  if(frontNavState && !frontFresh()){
+    if(!frontNoEchoLogged && frontValidAgeMs()>500UL){
+      frontNoEchoLogged=true;
+      logLine(String("NO_ECHO s=")+stateText(state)+
+              " validAgeMs="+String(frontValidAgeMs())+
+              " pollAlive="+String(frontPollingAlive()?1:0)+
+              " invalidStreak="+String(frontInvalidStreak));
+    }
+  }
+
+  bool forwardCollisionState=(state==PILLAR_CLASSIFY||state==PILLAR_OUT||state==PILLAR_PASS||state==PILLAR_RETURN||state==FAR_PILLAR_OUT||state==FAR_PILLAR_STRAIGHT||state==FAR_PILLAR_RETURN||state==FINAL_APPROACH||state==STUCK_FORWARD);
+  if(forwardCollisionState&&frontFresh()&&frontCm<=frontEmergencyTriggerCm){
+    beginFrontEmergencyBackup("FRONT_IMMINENT_COLLISION");return;
+  }
+  if(state==FRONT_ESCAPE_BACKUP){serviceFrontEmergencyBackup();return;}
+  if(state==FRONT_ESCAPE_ALIGN_FORWARD){serviceFrontEscapeForwardAlign();return;}
+  if(state==CHALLENGE_SELECTION){serviceChallengeSelection();return;}
+  if(state==PARK_EXIT_SETTLE||state==PARK_EXIT_MOVE||state==PARK_EXIT_BRAKE){serviceParkingExit();return;}
+  if(state==CORRIDOR){serviceCorridor();return;}
+  if(state==APPROACH_CORNER){serviceApproachCorner();return;}
+  if(state==CORNER){serviceCornerTurn();return;}
+  if(state==PILLAR_CLASSIFY||state==PILLAR_CLOSE_BACKUP||state==PILLAR_CLOSE_BRAKE||state==PILLAR_RESCAN||state==PILLAR_OUT||state==PILLAR_PASS||state==PILLAR_RETURN||state==FAR_PILLAR_OUT||state==FAR_PILLAR_STRAIGHT||state==FAR_PILLAR_RETURN||state==WALL_TAKEOVER){servicePillarStates();return;}
+  if(state==STUCK_BACKUP||state==STUCK_BRAKE||state==STUCK_FORWARD||state==STUCK_REJOIN){serviceStuckRecovery();return;}
+  if(state==OPEN_FINAL_FORWARD){serviceOpenFinal();return;}
+  if(state==FINAL_REVERSE||state==FINAL_CORNER||state==FINAL_REVERSE_CENTER||state==FINAL_APPROACH||state==PARKING_TURN||state==PARKING_FORWARD){servicePillarsFinal();return;}
+}
+
+void loadNetwork() {
+  Preferences p;
+  bool loaded=false;
+
+  if(p.begin(EMAM_NET_NS,false)) {
+    localSSID=p.getString("ssid","");
+    localPassword=p.getString("password","");
+    loaded=!localSSID.isEmpty();
+    p.end();
+  }
+
+  if(!loaded && p.begin(LEGACY_NET_NS,true)) {
+    localSSID=p.getString("ssid","");
+    localPassword=p.getString("password","");
+    loaded=!localSSID.isEmpty();
+    p.end();
+
+    if(loaded && p.begin(EMAM_NET_NS,false)) {
+      p.putString("ssid",localSSID);
+      p.putString("password",localPassword);
+      p.end();
+      logLine("NVS_MIGRATION network -> EMAM namespace");
+    }
+  }
+
+  if(!loaded) {
+    localSSID=WIFI_FIRST_SSID;
+    localPassword=WIFI_FIRST_PASSWORD;
+    if(p.begin(EMAM_NET_NS,false)) {
+      p.putString("ssid",localSSID);
+      p.putString("password",localPassword);
+      p.end();
+    }
+  }
+}
+void connectStation() {
+  if(localSSID.isEmpty())return;
+  WiFi.begin(localSSID.c_str(),localPassword.c_str());
+  lastWifiRetry=millis();
+  logLine(String("WIFI_STA_CONNECTING SSID=")+localSSID);
+}
+void serviceWifi() {
+  if(wifiChangePending && (uint32_t)(millis()-wifiChangeAt)>350){
+    wifiChangePending=false;WiFi.disconnect(false,false);connectStation();
+  }
+
+  if(WiFi.status()!=WL_CONNECTED && !wifiChangePending &&
+     (state==IDLE||state==FINISHED||state==FAULT) &&
+     (uint32_t)(millis()-lastWifiRetry)>30000UL)connectStation();
+}
+bool authorized() {
+  if(server.authenticate(WEB_USER,WEB_PASS))return true;
+  server.requestAuthentication();return false;
+}
+void sendJson(bool ok,const String &message) {
+  String data="{\"ok\":";data+=(ok?"true":"false");data+=" ,\"message\":\"";
+  for(size_t i=0;i<message.length();i++){
+    char c=message[i];if(c=='"'||c=='\\')data+='\\';if(c>=32)data+=c;
+  }
+  data+="\"}";
+  server.send(ok?200:400,"application/json",data);
+}
+void onStart(){if(!authorized())return;beginRace();sendJson(raceRunning,raceRunning?"MISSION_STARTED":"START_DENIED_CHECK_LOG");}
+void onReset(){if(!authorized())return;if(otaActive){sendJson(false,"OTA_ACTIVE");return;}
+  estop=false;
+  resetRace();
+  sendJson(true,yawResetToCurrentPending?"MISSION_RESET_YAW_ZERO_WAITING_FOR_IMU":"MISSION_RESET_YAW_ZERO_CONFIRMED");}
+void onEstop(){if(!authorized())return;estop=true;stopMotor();
+  if(state!=IDLE&&state!=FINISHED)stopForFault("EMERGENCY_STOP");
+  sendJson(true,"E_STOP_LATCHED");}
+void onRelease(){if(!authorized())return;if(state!=IDLE&&state!=FAULT&&state!=FINISHED){sendJson(false,"STOP_FIRST");return;}
+  estop=false;resetRace();sendJson(true,"E_STOP_RELEASED");}
+uint32_t rebootAt=0;
+void onReboot(){if(!authorized())return;if(otaActive){sendJson(false,"OTA_ACTIVE");return;}
+  stopMotor();rebootAt=millis()+600;sendJson(true,"ESP32_REBOOT_SCHEDULED");}
+void onManual(){
+  if(!authorized())return;
+  if(otaActive||estop||raceRunning||
+     (state!=IDLE&&state!=FINISHED&&state!=MANUAL)){
+    sendJson(false,"RESET_FAULT_BEFORE_MANUAL");return;
+  }
+
+  String action=server.arg("cmd");
+  const int requestedPct=server.hasArg("pct")
+      ? constrain(server.arg("pct").toInt(),20,100)
+      : 100;
+
+  if(action=="enable"){
+    manualSpeed=0;
+    manualSteering=0;
+    manualLast=millis();
+    stopMotor();
+    writeSteering(0,true);
+    if(state!=MANUAL)enterState(MANUAL);
+    sendJson(true,"MANUAL_ENABLED");
+    return;
+  }
+
+  if(action=="stop" || action=="exit"){
+    manualSpeed=0;
+    manualSteering=0;
+    stopMotor();
+    writeSteering(0,true);
+    if(state==MANUAL)enterState(IDLE);
+    sendJson(true,"MANUAL_EXITED");
+    return;
+  }
+
+  int throttlePct=0;
+  int steerPct=0;
+
+  if(server.hasArg("throttle") || server.hasArg("steer")){
+    throttlePct=server.hasArg("throttle")
+        ? constrain(server.arg("throttle").toInt(),-100,100)
+        : 0;
+    steerPct=server.hasArg("steer")
+        ? constrain(server.arg("steer").toInt(),-100,100)
+        : 0;
+  }else{
+
+    if(action=="forward")throttlePct=100;
+    else if(action=="reverse")throttlePct=-100;
+    else if(action=="left")steerPct=-100;
+    else if(action=="right")steerPct=100;
+    else if(action=="center"){throttlePct=0;steerPct=0;}
+    else {sendJson(false,"UNKNOWN_MANUAL_COMMAND");return;}
+  }
+
+  if(state!=MANUAL && throttlePct==0 && steerPct==0){
+    stopMotor();
+    writeSteering(0,true);
+    sendJson(true,"MANUAL_IDLE");
+    return;
+  }
+
+  if(state!=MANUAL)enterState(MANUAL);
+
+  const int maxDrivePwm=(int)cfg.speedDrive*requestedPct/100;
+  manualSpeed=(int)roundf((float)maxDrivePwm*(float)throttlePct/100.0f);
+
+  const float maxRight=cfg.servoCenter-cfg.servoRight;
+  const float maxLeft=cfg.servoLeft-cfg.servoCenter;
+  manualSteering=(steerPct>=0)
+      ? maxRight*(float)steerPct/100.0f
+      : maxLeft*(float)steerPct/100.0f;
+
+  manualLast=millis();
+
+  if(manualSpeed==0)stopMotor();
+
+  sendJson(true,"MANUAL_VECTOR_UPDATED");
+}
+
+String settingsJson(){
+  String s="{";s.reserve(5200);
+  #define F(k,v) s+='"';s+=k;s+="\":";s+=String(v);s+=',';
+
+  F("servoCenter",cfg.servoCenter);F("servoLeft",cfg.servoLeft);F("servoRight",cfg.servoRight);F("countsPerWheel",cfg.countsPerWheel);F("wheelDiamCm",cfg.wheelDiamCm);F("firstCorridorSpeed",firstCorridorSpeed);
+
+  F("blueIntersectionId",cameraBlueIntersectionId);F("orangeIntersectionId",cameraOrangeIntersectionId);
+  s+="\"redPillarIds\":\""+cameraIdListCsv(cameraRedIds,cameraRedCount)+"\",";
+  s+="\"greenPillarIds\":\""+cameraIdListCsv(cameraGreenIds,cameraGreenCount)+"\",";
+
+  F("surpriseRuleEnabled",comp.surpriseRuleEnabled);F("insideParkingCm",comp.insideParkingCm);
+
+  F("courseMemoryEnabled",courseMemoryEnabled);F("courseSpecialInvertEnabled",courseSpecialInvertEnabled);
+  F("courseLearningReverseCorners",courseLearningReverseCorners);F("cornerPwmMid",cornerPwmMid);F("cornerPwmNear",cornerPwmNear);F("cornerPwmFinal",cornerPwmFinal);F("courseMemoryCaptureMaxCm",courseMemoryCaptureMaxCm);
+  F("courseHeightConfidenceMin",courseHeightConfidenceMin);F("courseFrontClassifyHalfWidthCm",courseFrontClassifyHalfWidthCm);
+  F("courseSonarHeightResidualMaxCm",courseSonarHeightResidualMaxCm);F("courseSonarHeightMarginCm",courseSonarHeightMarginCm);
+  F("courseObjectClearMs",courseObjectClearMs);
+  F("orangeGreenCornerFrontCm",orangeGreenCornerFrontCm);F("orangeRedCornerFrontCm",orangeRedCornerFrontCm);
+  F("orangeGreenLeftWallCm",orangeGreenLeftWallCm);F("orangeRedRightWallCm",orangeRedRightWallCm);
+  F("learnedCornerWallSteerDeg",learnedCornerWallSteerDeg);F("learnedCornerWallPwm",learnedCornerWallPwm);F("yawP",comp.yawP);F("yawD",comp.yawD);F("yawLimit",comp.yawLimit);F("normalPwm",comp.normalPwm);F("approachPwm",comp.approachPwm);
+  F("pillarsNormalPwm",comp.pillarsNormalPwm);F("pillarsApproachPwm",comp.pillarsApproachPwm);F("pillarsCornerPwm",comp.pillarsCornerPwm);
+  F("pillarsYawP",comp.pillarsYawP);F("pillarsYawD",comp.pillarsYawD);F("pillarsYawLimit",comp.pillarsYawLimit);
+  F("pillarsMidpointKp",comp.pillarsMidpointKp);F("pillarsMidpointDeadbandCm",comp.pillarsMidpointDeadbandCm);F("pillarsMidpointBothWallsMaxCm",comp.pillarsMidpointBothWallsMaxCm);F("pillarsMidpointPostCornerDelayMs",comp.pillarsMidpointPostCornerDelayMs);F("pillarsMidpointYawErrorMaxDeg",comp.pillarsMidpointYawErrorMaxDeg);F("pillarsMidpointBiasMaxDeg",comp.pillarsMidpointBiasMaxDeg);
+  F("pillarsWallTriggerCm",comp.pillarsWallTriggerCm);F("pillarsWallCriticalCm",comp.pillarsWallCriticalCm);F("pillarsWallExtremeCm",comp.pillarsWallExtremeCm);F("pillarsWallSteerLogicalDeg",comp.pillarsWallSteerLogicalDeg);F("pillarsWallPwm",comp.pillarsWallPwm);
+  F("midpointKp",comp.midpointKp);F("midpointDeadbandCm",comp.midpointDeadbandCm);F("midpointBothWallsMaxCm",comp.midpointBothWallsMaxCm);F("midpointPostCornerDelayMs",comp.midpointPostCornerDelayMs);F("midpointYawErrorMaxDeg",comp.midpointYawErrorMaxDeg);F("midpointBiasMaxDeg",comp.midpointBiasMaxDeg);F("wallTriggerCm",comp.wallTriggerCm);F("wallCriticalCm",comp.wallCriticalCm);F("wallHoldCm",comp.wallHoldCm);F("wallSteerLogicalDeg",comp.wallSteerLogicalDeg);F("wallPwm",comp.wallPwm);
+
+  F("intersectionMinArea",comp.intersectionMinArea);F("intersectionMinCenterY",comp.intersectionMinCenterY);F("openFrontGateCm",comp.openFrontGateCm);F("pillarsFrontGateCm",comp.pillarsFrontGateCm);F("pillarsCornerReverse",comp.pillarsCornerReverse);F("sideGateCm",comp.sideGateCm);F("fallbackSideCm",comp.fallbackSideCm);F("turnPwm",comp.turnPwm);F("turnMaxSteerLogicalDeg",comp.turnMaxSteerLogicalDeg);F("turnMinSteerLogicalDeg",comp.turnMinSteerLogicalDeg);F("turnSlowdownRegionDeg",comp.turnSlowdownRegionDeg);F("turnToleranceDeg",comp.turnToleranceDeg);F("rearmMinTravelCm",comp.rearmMinTravelCm);F("rearmForceTravelCm",comp.rearmForceTravelCm);F("cameraEventCooldownMs",comp.cameraEventCooldownMs);
+
+  F("openFinalPwm",comp.openFinalPwm);F("openFinalDeferMs",comp.openFinalDeferMs);F("openFinalFrontStopCm",comp.openFinalFrontStopCm);
+
+  F("redPillarAvoidYawDir",redPillarAvoidYawDir);F("greenPillarAvoidYawDir",greenPillarAvoidYawDir);
+  F("blueExit1Cm",blueExitCm[0]);F("blueExit1Steer",blueExitSteer[0]);
+  F("blueExit2Cm",blueExitCm[1]);F("blueExit2Steer",blueExitSteer[1]);
+  F("blueExit3Cm",blueExitCm[2]);F("blueExit3Steer",blueExitSteer[2]);
+  F("blueExit4Cm",blueExitCm[3]);F("blueExit4Steer",blueExitSteer[3]);
+  F("orangeExit1Cm",orangeExitCm[0]);F("orangeExit1Steer",orangeExitSteer[0]);
+  F("orangeExit2Cm",orangeExitCm[1]);F("orangeExit2Steer",orangeExitSteer[1]);
+  F("orangeExit3Cm",orangeExitCm[2]);F("orangeExit3Steer",orangeExitSteer[2]);
+  F("orangeExit4Cm",orangeExitCm[3]);F("orangeExit4Steer",orangeExitSteer[3]);
+  F("exitForwardPwm",comp.exitForwardPwm);F("exitReversePwm",comp.exitReversePwm);F("exitSteerSettleMs",comp.exitSteerSettleMs);F("exitMotorStopMs",comp.exitMotorStopMs);
+  F("redA",comp.redA);F("redB",comp.redB);F("greenA",comp.greenA);F("greenB",comp.greenB);F("cameraFxPx",comp.cameraFxPx);F("normalPathHalfWidthCm",comp.normalPathHalfWidthCm);F("minPathIntrusionCm",comp.minPathIntrusionCm);
+  F("redMaxDistanceCm",comp.redMaxDistanceCm);F("greenMaxDistanceCm",comp.greenMaxDistanceCm);F("redMinArea",comp.redMinArea);F("greenMinArea",comp.greenMinArea);F("redMinHeightPx",comp.redMinHeightPx);F("greenMinHeightPx",comp.greenMinHeightPx);F("redMinBottomY",comp.redMinBottomY);F("greenMinBottomY",comp.greenMinBottomY);
+  F("redBaseOutYawDeg",comp.redBaseOutYawDeg);F("redExtraYawDeg",comp.redExtraYawDeg);F("greenBaseOutYawDeg",comp.greenBaseOutYawDeg);F("greenExtraYawDeg",comp.greenExtraYawDeg);F("pillarTurnPwm",comp.pillarTurnPwm);F("pillarPassPwm",comp.pillarPassPwm);F("passBaseCm",comp.passBaseCm);F("passFrontGain",comp.passFrontGain);F("passSideGain",comp.passSideGain);F("passAdditionalCm",comp.passAdditionalCm);F("closePillarCm",comp.closePillarCm);F("closeBackupCm",comp.closeBackupCm);F("closeBackupPwm",comp.closeBackupPwm);F("closeBrakeMs",comp.closeBrakeMs);F("closeRescanTimeoutMs",comp.closeRescanTimeoutMs);
+  F("frontEmergencyTriggerCm",frontEmergencyTriggerCm);F("frontEmergencyBackupCm",frontEmergencyBackupCm);F("frontEmergencyBackupPwm",frontEmergencyBackupPwm);F("frontEmergencyMaxMs",frontEmergencyMaxMs);
+  F("frontEmergencyAlignToleranceDeg",frontEmergencyAlignToleranceDeg);F("frontEmergencyAlignMaxExtraCm",frontEmergencyAlignMaxExtraCm);F("frontEmergencyAlignPwm",frontEmergencyAlignPwm);F("frontEmergencyAlignMaxMs",frontEmergencyAlignMaxMs);
+  F("farMinCm",comp.farMinCm);F("farMaxCm",comp.farMaxCm);F("farFrontMinCm",comp.farFrontMinCm);F("farAvoidSideMinCm",comp.farAvoidSideMinCm);F("farStraightCm",comp.farStraightCm);
+
+  F("p53MinArea",p53MinArea);F("p53MinHeightPx",p53MinHeightPx);F("p53ConfirmFrames",p53ConfirmFrames);F("p53SizeConfirmMs",p53SizeConfirmMs);
+  F("p53DistanceGateEnabled",p53DistanceGateEnabled);F("p53MaxDetectDistanceCm",p53MaxDetectDistanceCm);
+  F("p53CameraPriorityHoldMs",p53CameraPriorityHoldMs);F("p53CooldownMs",p53CooldownMs);F("p53DetectPwm",p53DetectPwm);
+  F("p53RedOutYawDeg",p53RedOutYawDeg);F("p53GreenOutYawDeg",p53GreenOutYawDeg);F("p53PassCm",p53PassCm);F("p53PassMaxCm",p53PassMaxCm);
+  F("p53OutPwm",p53OutPwm);F("p53PassPwm",p53PassPwm);F("p53ReturnPwm",p53ReturnPwm);
+  F("p53OutKp",p53OutKp);F("p53OutKd",p53OutKd);F("p53OutSteerMinDeg",p53OutSteerMinDeg);F("p53OutSteerMaxDeg",p53OutSteerMaxDeg);
+  F("p53PassKp",p53PassKp);F("p53PassKd",p53PassKd);F("p53PassSteerMinDeg",p53PassSteerMinDeg);F("p53PassSteerMaxDeg",p53PassSteerMaxDeg);F("p53PassDeadbandDeg",p53PassDeadbandDeg);
+  F("p53ReturnKp",p53ReturnKp);F("p53ReturnKd",p53ReturnKd);F("p53ReturnSteerMinDeg",p53ReturnSteerMinDeg);F("p53ReturnSteerMaxDeg",p53ReturnSteerMaxDeg);
+  F("p53SteerImmediate",p53SteerImmediate);F("p53OutToleranceDeg",p53OutToleranceDeg);F("p53ReturnToleranceDeg",p53ReturnToleranceDeg);F("p53TurnMaxMs",p53TurnMaxMs);
+  F("p53UltrasonicFallbackEnabled",p53UltrasonicFallbackEnabled);F("p53FallbackMinTravelCm",p53FallbackMinTravelCm);
+
+  F("pillarAvoidCooldownMs",pillarAvoidCooldownMs);F("pillarOutToleranceDeg",pillarOutToleranceDeg);F("pillarReturnToleranceDeg",pillarReturnToleranceDeg);F("pillarYawMaxMs",pillarYawMaxMs);
+  F("wallAvoidPauseAfterPillarMs",wallAvoidPauseAfterPillarMs);
+
+  F("pillarYawStuckRecoveryEnabled",pillarYawStuckRecoveryEnabled);
+  F("stuckBackupMaxMs",stuckBackupMaxMs);F("stuckRecoveryEncoderTimeoutMs",stuckRecoveryEncoderTimeoutMs);
+  F("stuckRecoveryServoCenterDeg",stuckRecoveryServoCenterDeg);F("stuckSlowdownErrorDeg",stuckSlowdownErrorDeg);
+  F("stuckYawPriorityMs",stuckYawPriorityMs);F("stuckSideEmergencyStopCm",stuckSideEmergencyStopCm);
+  F("stuckWallTakeoverTriggerCm",stuckWallTakeoverTriggerCm);F("stuckWallTakeoverSteerDeg",stuckWallTakeoverSteerDeg);
+  F("stuckWallTakeoverPwm",stuckWallTakeoverPwm);F("stuckWallTakeoverMaxMs",stuckWallTakeoverMaxMs);
+  F("stuckSideDataLostFaultMs",stuckSideDataLostFaultMs);
+  F("stuckGraceMs",comp.stuckGraceMs);F("stuckWindowMs",comp.stuckWindowMs);F("stuckMinProgressDeg",comp.stuckMinProgressDeg);F("stuckMinRemainingDeg",comp.stuckMinRemainingDeg);
+  F("stuckReverseCm",comp.stuckReverseCm);F("stuckReversePwm",comp.stuckReversePwm);F("stuckBrakeMs",comp.stuckBrakeMs);
+  F("stuckForwardMaxPwm",comp.stuckForwardMaxPwm);F("stuckForwardNearPwm",comp.stuckForwardNearPwm);F("stuckSteerLogicalDeg",comp.stuckSteerLogicalDeg);
+  F("stuckCompleteToleranceDeg",comp.stuckCompleteToleranceDeg);F("stuckForwardMaxCm",comp.stuckForwardMaxCm);F("stuckReturnMaxMs",comp.stuckReturnMaxMs);F("stuckMaxRecoveries",comp.stuckMaxRecoveries);
+  F("stuckRejoinCm",stuckRejoinCm);F("stuckRejoinPwm",stuckRejoinPwm);F("stuckRejoinMaxMs",stuckRejoinMaxMs);
+
+  F("surpriseConfidenceMin",comp.surpriseConfidenceMin);F("surpriseResidualMaxCm",comp.surpriseResidualMaxCm);F("redShortA",comp.redShortA);F("redShortB",comp.redShortB);F("redTallA",comp.redTallA);F("redTallB",comp.redTallB);F("greenShortA",comp.greenShortA);F("greenShortB",comp.greenShortB);F("greenTallA",comp.greenTallA);F("greenTallB",comp.greenTallB);F("surpriseTrackToleranceCm",comp.surpriseTrackToleranceCm);
+
+  F("finalReverseCm",comp.finalReverseCm);F("finalReversePwm",comp.finalReversePwm);F("finalReverseCenterMs",comp.finalReverseCenterMs);F("finalReverseCenterPwm",comp.finalReverseCenterPwm);F("finalBlueApproachCm",comp.finalBlueApproachCm);F("finalOrangeApproachCm",comp.finalOrangeApproachCm);F("finalCornerToleranceDeg",comp.finalCornerToleranceDeg);F("finalCornerMaxSteerLogicalDeg",comp.finalCornerMaxSteerLogicalDeg);F("finalCornerMinSteerLogicalDeg",comp.finalCornerMinSteerLogicalDeg);F("parkingTurnPwm",comp.parkingTurnPwm);F("parkingEntryAngleDeg",comp.parkingEntryAngleDeg);F("parkingTurnToleranceDeg",comp.parkingTurnToleranceDeg);F("parkingFrontStopCm",comp.parkingFrontStopCm);
+  #undef F
+  if(s.endsWith(","))s.remove(s.length()-1);s+='}';return s;
+}
+void onGetConfig(){if(!authorized())return;server.send(200,"application/json",settingsJson());}
+
+void onIMUTest(){
+  if(!authorized())return;if(otaActive||raceRunning||state==MANUAL){sendJson(false,"STOP_MISSION_BEFORE_IMU_TEST");return;}
+  checkBNOAddresses();uint8_t page=0xFF;if(bnoReadByte(0x07,page)){imuPageReg=page;if(page!=0){bnoWriteByte(0x07,0);delay(3);}}
+  uint8_t value=0xFF;bool got=bnoReadByte(0x00,value);imuChipID=got?(int)value:-1;if(got&&value==0xA0)recordBNORegisterSnapshot();
+  String r="BNO055 0x28=";r+=(imuI2c28?"ACK":"NONE");r+=" CHIP=";r+=(got?String("0x")+String(value,HEX):String("NO_READ"));r+=" MODE="+String(imuModeReg)+" I2C_ERR="+String(imuBusError);logLine(r);sendJson(true,r);
+}
+void onIMURetry(){if(!authorized())return;if(otaActive||raceRunning||state==MANUAL){sendJson(false,"STOP_MISSION_BEFORE_IMU_RETRY");return;}startBNOInitialization(false);sendJson(imuReady,imuReady?"IMU_CONFIGURED_WAIT_FOR_YAW":"IMU_RETRY_FAILED");}
+void onCameraRetry(){if(!authorized())return;if(otaActive||raceRunning||state==MANUAL){sendJson(false,"STOP_MISSION_BEFORE_CAMERA_RETRY");return;}bool ok=initializeHuskyColor(true);sendJson(ok,ok?"HUSKYLENS_COLOR_READY":"HUSKYLENS_RETRY_FAILED_AUTO_RETRY_ACTIVE");}
+
+void onSaveServoOnly(){
+  if(!authorized())return;
+  if(raceRunning||state==MANUAL||otaActive){
+    sendJson(false,"STOP_MISSION_BEFORE_SERVO_TUNING");
+    return;
+  }
+
+  RobotSettings next=cfg;
+
+  if(server.hasArg("servoCenter"))
+    next.servoCenter=constrain(server.arg("servoCenter").toFloat(),0.0f,180.0f);
+  if(server.hasArg("servoLeft"))
+    next.servoLeft=constrain(server.arg("servoLeft").toFloat(),0.0f,180.0f);
+  if(server.hasArg("servoRight"))
+    next.servoRight=constrain(server.arg("servoRight").toFloat(),0.0f,180.0f);
+
+  if(!validateSettings(next)){
+    sendJson(false,"INVALID_SERVO_TECHNICAL_VALUE");
+    return;
+  }
+
+  const RobotSettings oldCfg=cfg;
+  cfg=next;
+
+  if(!saveSettings()){
+    cfg=oldCfg;
+    sendJson(false,"SERVO_NVS_SAVE_FAILED");
+    return;
+  }
+
+  filteredSteer=0.0f;
+  steeringDeg=0.0f;
+  writeSteering(0.0f,true);
+
+  logLine(String("V69_SERVO_SAVED center=")+String(cfg.servoCenter,1)+
+          " left="+String(cfg.servoLeft,1)+
+          " right="+String(cfg.servoRight,1));
+  sendJson(true,"SERVO_SETTINGS_SAVED");
+}
+
+static const uint16_t NVS_OK_COMP       = 1u<<0;
+static const uint16_t NVS_OK_ROBOT      = 1u<<1;
+static const uint16_t NVS_OK_FIRST      = 1u<<2;
+static const uint16_t NVS_OK_FRONT      = 1u<<3;
+static const uint16_t NVS_OK_PILLAR_REC = 1u<<4;
+static const uint16_t NVS_OK_CAM_IDS    = 1u<<5;
+static const uint16_t NVS_OK_BEHAVIOR   = 1u<<6;
+static const uint16_t NVS_OK_P53        = 1u<<7;
+static const uint16_t NVS_OK_STUCK      = 1u<<8;
+static const uint16_t NVS_OK_COURSE      = 1u<<9;
+static const uint16_t NVS_OK_ALL        = (1u<<10)-1u;
+
+uint16_t saveAllCurrentSettingsMask(){
+  uint16_t m=0;
+
+  if(saveCompetitionSettings())     m|=NVS_OK_COMP;
+  else logLine("NVS_SAVE_FAIL COMPETITION");
+
+  if(saveSettings())                m|=NVS_OK_ROBOT;
+  else logLine("NVS_SAVE_FAIL ROBOT_SETTINGS");
+
+  if(saveFirstCorridorSpeed())      m|=NVS_OK_FIRST;
+  else logLine("NVS_SAVE_FAIL FIRST_CORRIDOR");
+
+  if(saveFrontRecoverySettings())   m|=NVS_OK_FRONT;
+  else logLine("NVS_SAVE_FAIL FRONT_RECOVERY");
+
+  if(savePillarRecoverySettings())  m|=NVS_OK_PILLAR_REC;
+  else logLine("NVS_SAVE_FAIL PILLAR_RECOVERY");
+
+  if(saveCameraIdSettings())        m|=NVS_OK_CAM_IDS;
+  else logLine("NVS_SAVE_FAIL CAMERA_IDS");
+
+  if(saveBehaviorSettings())        m|=NVS_OK_BEHAVIOR;
+  else logLine("NVS_SAVE_FAIL BEHAVIOR");
+
+  if(saveP53Settings())             m|=NVS_OK_P53;
+  else logLine("NVS_SAVE_FAIL PILLAR_TUNING");
+
+  if(saveExactStuckSettings())      m|=NVS_OK_STUCK;
+  else logLine("NVS_SAVE_FAIL STUCK_RECOVERY");
+
+  if(saveCourseMemorySettings())      m|=NVS_OK_COURSE;
+  else logLine("NVS_SAVE_FAIL COURSE_MEMORY");
+
+  return m;
+}
+
+String nvsFailedGroups(uint16_t m){
+  String s;
+  auto add=[&](const char* n){
+    if(s.length())s+=",";
+    s+=n;
+  };
+  if(!(m&NVS_OK_COMP))add("COMPETITION");
+  if(!(m&NVS_OK_ROBOT))add("ROBOT_SETTINGS");
+  if(!(m&NVS_OK_FIRST))add("FIRST_CORRIDOR");
+  if(!(m&NVS_OK_FRONT))add("FRONT_RECOVERY");
+  if(!(m&NVS_OK_PILLAR_REC))add("PILLAR_RECOVERY");
+  if(!(m&NVS_OK_CAM_IDS))add("CAMERA_IDS");
+  if(!(m&NVS_OK_BEHAVIOR))add("BEHAVIOR");
+  if(!(m&NVS_OK_P53))add("PILLAR_TUNING");
+  if(!(m&NVS_OK_STUCK))add("STUCK_RECOVERY");
+  if(!(m&NVS_OK_COURSE))add("COURSE_MEMORY");
+  return s;
+}
+
+bool clearCurrentNvsNamespace(const char* ns){
+  Preferences p;
+  if(!p.begin(ns,false))return false;
+  const bool ok=p.clear();
+  p.end();
+  return ok;
+}
+
+void repairFailedCurrentNvsNamespaces(uint16_t mask){
+
+  if(!(mask&NVS_OK_ROBOT))      clearCurrentNvsNamespace(EMAM_CFG_NS);
+  if(!(mask&NVS_OK_FIRST))      clearCurrentNvsNamespace(EMAM_START_NS);
+  if(!(mask&NVS_OK_FRONT))      clearCurrentNvsNamespace(EMAM_FRONT_RECOVERY_NS);
+  if(!(mask&NVS_OK_PILLAR_REC)) clearCurrentNvsNamespace(EMAM_PILLAR_RECOVERY_NS);
+  if(!(mask&NVS_OK_CAM_IDS))    clearCurrentNvsNamespace(EMAM_CAMERA_IDS_NS);
+  if(!(mask&NVS_OK_BEHAVIOR))   clearCurrentNvsNamespace(EMAM_BEHAVIOR_NS);
+  if(!(mask&NVS_OK_P53))        clearCurrentNvsNamespace(EMAM_PILLAR_V53_NS);
+  if(!(mask&NVS_OK_STUCK))      clearCurrentNvsNamespace(EMAM_PILLAR_STUCK_EXACT_NS);
+
+  if(!(mask&NVS_OK_COURSE)){
+
+    if(clearCurrentNvsNamespace(EMAM_COURSE_MEM_NS)){
+      saveCourseMemoryData();
+      Preferences p;
+      if(p.begin(EMAM_COURSE_MEM_NS,false)){
+        p.putBool("v70learn",true);
+        p.end();
+      }
+    }
+  }
+}
+
+bool clearObsoleteNamespace(const char* ns){
+  Preferences p;
+  if(!p.begin(ns,false)){
+    logLine(String("NVS_CLEAN_OPEN_FAIL ")+ns);
+    return false;
+  }
+  const bool ok=p.clear();
+  p.end();
+  logLine(String("NVS_CLEAN ")+ns+"="+(ok?"OK":"FAIL"));
+  return ok;
+}
+
+void cleanupObsoleteNvsNamespaces(){
+
+  static const char* oldNs[]={
+    "fahd2_clean",
+    "fahd3_start35",
+    "fahd2_net",
+    "emam3_pillar53",
+    "emam3_wallstuck",
+    "emam3_wallstuck56"
+  };
+
+  logLine("NVS_CLEANUP_OLD_NAMESPACES_BEGIN");
+  for(size_t i=0;i<sizeof(oldNs)/sizeof(oldNs[0]);i++){
+    clearObsoleteNamespace(oldNs[i]);
+  }
+  logLine("NVS_CLEANUP_OLD_NAMESPACES_END");
+}
+
+void onSaveConfig(){
+  if(!authorized())return;if(raceRunning||state==MANUAL||otaActive){sendJson(false,"STOP_MISSION_BEFORE_TUNING");return;}
+  CompetitionSettings p=comp;RobotSettings h=cfg;uint8_t first=firstCorridorSpeed;
+
+  uint8_t newCourseMemoryEnabled=courseMemoryEnabled;
+  uint8_t newCourseSpecialInvertEnabled=courseSpecialInvertEnabled;
+  uint8_t newCourseLearningReverseCorners=4;
+  uint8_t newCornerPwmMid=cornerPwmMid,newCornerPwmNear=cornerPwmNear,newCornerPwmFinal=cornerPwmFinal;
+  float newCourseMemoryCaptureMaxCm=courseMemoryCaptureMaxCm;
+  float newCourseHeightConfidenceMin=courseHeightConfidenceMin;
+  float newCourseFrontClassifyHalfWidthCm=courseFrontClassifyHalfWidthCm;
+  float newCourseSonarHeightResidualMaxCm=courseSonarHeightResidualMaxCm;
+  float newCourseSonarHeightMarginCm=courseSonarHeightMarginCm;
+  uint32_t newCourseObjectClearMs=courseObjectClearMs;
+  float newOrangeGreenCornerFrontCm=orangeGreenCornerFrontCm;
+  float newOrangeRedCornerFrontCm=orangeRedCornerFrontCm;
+  float newOrangeGreenLeftWallCm=orangeGreenLeftWallCm;
+  float newOrangeRedRightWallCm=orangeRedRightWallCm;
+  float newLearnedCornerWallSteerDeg=learnedCornerWallSteerDeg;
+  uint8_t newLearnedCornerWallPwm=learnedCornerWallPwm;
+
+  int8_t newRedAvoidDir=redPillarAvoidYawDir,newGreenAvoidDir=greenPillarAvoidYawDir;
+  float newBlueExitCm[4],newBlueExitSteer[4],newOrangeExitCm[4],newOrangeExitSteer[4];
+  memcpy(newBlueExitCm,blueExitCm,sizeof(newBlueExitCm));
+  memcpy(newBlueExitSteer,blueExitSteer,sizeof(newBlueExitSteer));
+  memcpy(newOrangeExitCm,orangeExitCm,sizeof(newOrangeExitCm));
+  memcpy(newOrangeExitSteer,orangeExitSteer,sizeof(newOrangeExitSteer));
+
+  if(server.hasArg("redPillarAvoidYawDir"))newRedAvoidDir=(int8_t)server.arg("redPillarAvoidYawDir").toInt();
+  if(server.hasArg("greenPillarAvoidYawDir"))newGreenAvoidDir=(int8_t)server.arg("greenPillarAvoidYawDir").toInt();
+
+  const char* bCmKeys[4]={"blueExit1Cm","blueExit2Cm","blueExit3Cm","blueExit4Cm"};
+  const char* bStKeys[4]={"blueExit1Steer","blueExit2Steer","blueExit3Steer","blueExit4Steer"};
+  const char* oCmKeys[4]={"orangeExit1Cm","orangeExit2Cm","orangeExit3Cm","orangeExit4Cm"};
+  const char* oStKeys[4]={"orangeExit1Steer","orangeExit2Steer","orangeExit3Steer","orangeExit4Steer"};
+  for(int i=0;i<4;i++){
+    if(server.hasArg(bCmKeys[i]))newBlueExitCm[i]=server.arg(bCmKeys[i]).toFloat();
+    if(server.hasArg(bStKeys[i]))newBlueExitSteer[i]=server.arg(bStKeys[i]).toFloat();
+    if(server.hasArg(oCmKeys[i]))newOrangeExitCm[i]=server.arg(oCmKeys[i]).toFloat();
+    if(server.hasArg(oStKeys[i]))newOrangeExitSteer[i]=server.arg(oStKeys[i]).toFloat();
+  }
+
+  if((newRedAvoidDir!=1&&newRedAvoidDir!=-1)||(newGreenAvoidDir!=1&&newGreenAvoidDir!=-1)){
+    sendJson(false,"INVALID_PILLAR_AVOID_DIRECTION");return;
+  }
+
+  uint8_t newBlueId=cameraBlueIntersectionId,newOrangeId=cameraOrangeIntersectionId;
+  uint8_t newRedIds[CAMERA_ID_MAX]={0},newGreenIds[CAMERA_ID_MAX]={0};
+  uint8_t newRedCount=cameraRedCount,newGreenCount=cameraGreenCount;
+  memcpy(newRedIds,cameraRedIds,sizeof(newRedIds));
+  memcpy(newGreenIds,cameraGreenIds,sizeof(newGreenIds));
+
+  if(server.hasArg("blueIntersectionId"))newBlueId=(uint8_t)server.arg("blueIntersectionId").toInt();
+  if(server.hasArg("orangeIntersectionId"))newOrangeId=(uint8_t)server.arg("orangeIntersectionId").toInt();
+  if(server.hasArg("redPillarIds") && !parseCameraIdList(server.arg("redPillarIds"),newRedIds,newRedCount)){
+    sendJson(false,"INVALID_RED_PILLAR_IDS_USE_COMMA_SEPARATED_1_TO_255");return;
+  }
+  if(server.hasArg("greenPillarIds") && !parseCameraIdList(server.arg("greenPillarIds"),newGreenIds,newGreenCount)){
+    sendJson(false,"INVALID_GREEN_PILLAR_IDS_USE_COMMA_SEPARATED_1_TO_255");return;
+  }
+  if(!validateCameraIds(newBlueId,newOrangeId,newRedIds,newRedCount,newGreenIds,newGreenCount)){
+    sendJson(false,"CAMERA_ID_CONFLICT_OR_INVALID_MAPPING");return;
+  }
+
+  if(server.hasArg("courseMemoryEnabled"))newCourseMemoryEnabled=(uint8_t)(server.arg("courseMemoryEnabled").toInt()?1:0);
+  if(server.hasArg("courseSpecialInvertEnabled"))newCourseSpecialInvertEnabled=(uint8_t)(server.arg("courseSpecialInvertEnabled").toInt()?1:0);
+
+  newCourseLearningReverseCorners=4;
+  if(server.hasArg("cornerPwmMid"))newCornerPwmMid=(uint8_t)constrain(server.arg("cornerPwmMid").toInt(),0,255);
+  if(server.hasArg("cornerPwmNear"))newCornerPwmNear=(uint8_t)constrain(server.arg("cornerPwmNear").toInt(),0,255);
+  if(server.hasArg("cornerPwmFinal"))newCornerPwmFinal=(uint8_t)constrain(server.arg("cornerPwmFinal").toInt(),0,255);
+  if(server.hasArg("courseMemoryCaptureMaxCm"))newCourseMemoryCaptureMaxCm=server.arg("courseMemoryCaptureMaxCm").toFloat();
+  if(server.hasArg("courseHeightConfidenceMin"))newCourseHeightConfidenceMin=server.arg("courseHeightConfidenceMin").toFloat();
+  if(server.hasArg("courseFrontClassifyHalfWidthCm"))newCourseFrontClassifyHalfWidthCm=server.arg("courseFrontClassifyHalfWidthCm").toFloat();
+  if(server.hasArg("courseSonarHeightResidualMaxCm"))newCourseSonarHeightResidualMaxCm=server.arg("courseSonarHeightResidualMaxCm").toFloat();
+  if(server.hasArg("courseSonarHeightMarginCm"))newCourseSonarHeightMarginCm=server.arg("courseSonarHeightMarginCm").toFloat();
+  if(server.hasArg("courseObjectClearMs"))newCourseObjectClearMs=(uint32_t)max(0L,server.arg("courseObjectClearMs").toInt());
+  if(server.hasArg("orangeGreenCornerFrontCm"))newOrangeGreenCornerFrontCm=server.arg("orangeGreenCornerFrontCm").toFloat();
+  if(server.hasArg("orangeRedCornerFrontCm"))newOrangeRedCornerFrontCm=server.arg("orangeRedCornerFrontCm").toFloat();
+  if(server.hasArg("orangeGreenLeftWallCm"))newOrangeGreenLeftWallCm=server.arg("orangeGreenLeftWallCm").toFloat();
+  if(server.hasArg("orangeRedRightWallCm"))newOrangeRedRightWallCm=server.arg("orangeRedRightWallCm").toFloat();
+  if(server.hasArg("learnedCornerWallSteerDeg"))newLearnedCornerWallSteerDeg=server.arg("learnedCornerWallSteerDeg").toFloat();
+  if(server.hasArg("learnedCornerWallPwm"))newLearnedCornerWallPwm=(uint8_t)constrain(server.arg("learnedCornerWallPwm").toInt(),0,255);
+
+  #define SF(n) if(server.hasArg(#n))p.n=server.arg(#n).toFloat();
+  #define SU(n) if(server.hasArg(#n))p.n=(uint8_t)constrain(server.arg(#n).toInt(),0,255);
+  #define SUI(n) if(server.hasArg(#n)){ long _emamV=server.arg(#n).toInt(); p.n=(uint32_t)(_emamV<0L?0L:_emamV); }
+  SU(surpriseRuleEnabled);SF(insideParkingCm);SF(yawP);SF(yawD);SF(yawLimit);SU(normalPwm);SU(approachPwm);
+  SU(pillarsNormalPwm);SU(pillarsApproachPwm);SU(pillarsCornerPwm);SF(pillarsYawP);SF(pillarsYawD);SF(pillarsYawLimit);
+  SF(pillarsMidpointKp);SF(pillarsMidpointDeadbandCm);SF(pillarsMidpointBothWallsMaxCm);SUI(pillarsMidpointPostCornerDelayMs);SF(pillarsMidpointYawErrorMaxDeg);SF(pillarsMidpointBiasMaxDeg);
+  SF(pillarsWallTriggerCm);SF(pillarsWallCriticalCm);SF(pillarsWallExtremeCm);SF(pillarsWallSteerLogicalDeg);SU(pillarsWallPwm);
+  SF(midpointKp);SF(midpointDeadbandCm);SF(midpointBothWallsMaxCm);SUI(midpointPostCornerDelayMs);SF(midpointYawErrorMaxDeg);SF(midpointBiasMaxDeg);SF(wallTriggerCm);SF(wallCriticalCm);SF(wallHoldCm);SF(wallSteerLogicalDeg);SU(wallPwm);
+  SF(intersectionMinArea);SF(intersectionMinCenterY);SF(openFrontGateCm);SF(pillarsFrontGateCm);SU(pillarsCornerReverse);SF(sideGateCm);SF(fallbackSideCm);SU(turnPwm);SF(turnMaxSteerLogicalDeg);SF(turnMinSteerLogicalDeg);SF(turnSlowdownRegionDeg);SF(turnToleranceDeg);SF(rearmMinTravelCm);SF(rearmForceTravelCm);SUI(cameraEventCooldownMs);
+  SU(openFinalPwm);SUI(openFinalDeferMs);SF(openFinalFrontStopCm);
+  SF(exitStage1Cm);SF(exitStage2Cm);SF(exitStage3Cm);SF(exitStage4Cm);SU(exitForwardPwm);SU(exitReversePwm);SF(exitBlueSteerLogicalDeg);SF(exitOrangeSteerLogicalDeg);SUI(exitSteerSettleMs);SUI(exitMotorStopMs);
+  SF(redA);SF(redB);SF(greenA);SF(greenB);SF(cameraFxPx);SF(normalPathHalfWidthCm);SF(minPathIntrusionCm);SF(redMaxDistanceCm);SF(greenMaxDistanceCm);SF(redMinArea);SF(greenMinArea);SF(redMinHeightPx);SF(greenMinHeightPx);SF(redMinBottomY);SF(greenMinBottomY);SF(redBaseOutYawDeg);SF(redExtraYawDeg);SF(greenBaseOutYawDeg);SF(greenExtraYawDeg);SU(pillarTurnPwm);SU(pillarPassPwm);SF(passBaseCm);SF(passFrontGain);SF(passSideGain);SF(passAdditionalCm);SF(closePillarCm);SF(closeBackupCm);SU(closeBackupPwm);SUI(closeBrakeMs);SUI(closeRescanTimeoutMs);SF(farMinCm);SF(farMaxCm);SF(farFrontMinCm);SF(farAvoidSideMinCm);SF(farStraightCm);
+  SUI(stuckGraceMs);SUI(stuckWindowMs);SF(stuckMinProgressDeg);SF(stuckMinRemainingDeg);SF(stuckReverseCm);SU(stuckReversePwm);SUI(stuckBrakeMs);SU(stuckForwardMaxPwm);SU(stuckForwardNearPwm);SF(stuckSteerLogicalDeg);SF(stuckCompleteToleranceDeg);SF(stuckForwardMaxCm);SUI(stuckReturnMaxMs);SU(stuckMaxRecoveries);
+  SF(surpriseConfidenceMin);SF(surpriseResidualMaxCm);SF(redShortA);SF(redShortB);SF(redTallA);SF(redTallB);SF(greenShortA);SF(greenShortB);SF(greenTallA);SF(greenTallB);SF(surpriseTrackToleranceCm);
+  SF(finalReverseCm);SU(finalReversePwm);SUI(finalReverseCenterMs);SU(finalReverseCenterPwm);SF(finalBlueApproachCm);SF(finalOrangeApproachCm);SF(finalCornerToleranceDeg);SF(finalCornerMaxSteerLogicalDeg);SF(finalCornerMinSteerLogicalDeg);SU(parkingTurnPwm);SF(parkingEntryAngleDeg);SF(parkingTurnToleranceDeg);SF(parkingFrontStopCm);
+  #undef SF
+  #undef SU
+  #undef SUI
+  uint16_t newP53MinArea=p53MinArea,newP53MinHeight=p53MinHeightPx;
+  uint8_t newP53Confirm=p53ConfirmFrames,newP53DetectPwm=p53DetectPwm;
+  uint8_t newP53DistanceGate=p53DistanceGateEnabled;
+  float newP53MaxDetectDistance=p53MaxDetectDistanceCm;
+  uint32_t newP53SizeConfirmMs=p53SizeConfirmMs;
+  uint32_t newP53HoldMs=p53CameraPriorityHoldMs,newP53Cooldown=p53CooldownMs,newP53TurnMax=p53TurnMaxMs;
+  float newP53RedOut=p53RedOutYawDeg,newP53GreenOut=p53GreenOutYawDeg,newP53Pass=p53PassCm,newP53PassMax=p53PassMaxCm;
+  uint8_t newP53OutPwm=p53OutPwm,newP53PassPwm=p53PassPwm,newP53ReturnPwm=p53ReturnPwm,newP53Fallback=p53UltrasonicFallbackEnabled;
+  float newP53OutKp=p53OutKp,newP53OutKd=p53OutKd,newP53OutMin=p53OutSteerMinDeg,newP53OutMax=p53OutSteerMaxDeg;
+  float newP53PassKp=p53PassKp,newP53PassKd=p53PassKd,newP53PassMin=p53PassSteerMinDeg,newP53PassMaxSteer=p53PassSteerMaxDeg,newP53PassDb=p53PassDeadbandDeg;
+  float newP53ReturnKp=p53ReturnKp,newP53ReturnKd=p53ReturnKd,newP53ReturnMin=p53ReturnSteerMinDeg,newP53ReturnMax=p53ReturnSteerMaxDeg;
+  uint8_t newP53SteerImmediate=p53SteerImmediate;
+  float newP53OutTol=p53OutToleranceDeg,newP53ReturnTol=p53ReturnToleranceDeg,newP53FallbackTravel=p53FallbackMinTravelCm;
+
+  if(server.hasArg("p53MinArea"))newP53MinArea=(uint16_t)server.arg("p53MinArea").toInt();
+  if(server.hasArg("p53MinHeightPx"))newP53MinHeight=(uint16_t)server.arg("p53MinHeightPx").toInt();
+  if(server.hasArg("p53ConfirmFrames"))newP53Confirm=(uint8_t)server.arg("p53ConfirmFrames").toInt();
+  if(server.hasArg("p53SizeConfirmMs")){long v=server.arg("p53SizeConfirmMs").toInt();newP53SizeConfirmMs=(uint32_t)(v<0?0:v);}
+  if(server.hasArg("p53DistanceGateEnabled"))newP53DistanceGate=(uint8_t)(server.arg("p53DistanceGateEnabled").toInt()?1:0);
+  if(server.hasArg("p53MaxDetectDistanceCm"))newP53MaxDetectDistance=server.arg("p53MaxDetectDistanceCm").toFloat();
+  if(server.hasArg("p53CameraPriorityHoldMs"))newP53HoldMs=(uint32_t)max(0L,server.arg("p53CameraPriorityHoldMs").toInt());
+  if(server.hasArg("p53CooldownMs"))newP53Cooldown=(uint32_t)max(0L,server.arg("p53CooldownMs").toInt());
+  if(server.hasArg("p53DetectPwm"))newP53DetectPwm=(uint8_t)server.arg("p53DetectPwm").toInt();
+  if(server.hasArg("p53RedOutYawDeg"))newP53RedOut=server.arg("p53RedOutYawDeg").toFloat();
+  if(server.hasArg("p53GreenOutYawDeg"))newP53GreenOut=server.arg("p53GreenOutYawDeg").toFloat();
+  if(server.hasArg("p53PassCm"))newP53Pass=server.arg("p53PassCm").toFloat();
+  if(server.hasArg("p53PassMaxCm"))newP53PassMax=server.arg("p53PassMaxCm").toFloat();
+  if(server.hasArg("p53OutPwm"))newP53OutPwm=(uint8_t)server.arg("p53OutPwm").toInt();
+  if(server.hasArg("p53PassPwm"))newP53PassPwm=(uint8_t)server.arg("p53PassPwm").toInt();
+  if(server.hasArg("p53ReturnPwm"))newP53ReturnPwm=(uint8_t)server.arg("p53ReturnPwm").toInt();
+  if(server.hasArg("p53OutKp"))newP53OutKp=server.arg("p53OutKp").toFloat();
+  if(server.hasArg("p53OutKd"))newP53OutKd=server.arg("p53OutKd").toFloat();
+  if(server.hasArg("p53OutSteerMinDeg"))newP53OutMin=server.arg("p53OutSteerMinDeg").toFloat();
+  if(server.hasArg("p53OutSteerMaxDeg"))newP53OutMax=server.arg("p53OutSteerMaxDeg").toFloat();
+  if(server.hasArg("p53PassKp"))newP53PassKp=server.arg("p53PassKp").toFloat();
+  if(server.hasArg("p53PassKd"))newP53PassKd=server.arg("p53PassKd").toFloat();
+  if(server.hasArg("p53PassSteerMinDeg"))newP53PassMin=server.arg("p53PassSteerMinDeg").toFloat();
+  if(server.hasArg("p53PassSteerMaxDeg"))newP53PassMaxSteer=server.arg("p53PassSteerMaxDeg").toFloat();
+  if(server.hasArg("p53PassDeadbandDeg"))newP53PassDb=server.arg("p53PassDeadbandDeg").toFloat();
+  if(server.hasArg("p53ReturnKp"))newP53ReturnKp=server.arg("p53ReturnKp").toFloat();
+  if(server.hasArg("p53ReturnKd"))newP53ReturnKd=server.arg("p53ReturnKd").toFloat();
+  if(server.hasArg("p53ReturnSteerMinDeg"))newP53ReturnMin=server.arg("p53ReturnSteerMinDeg").toFloat();
+  if(server.hasArg("p53ReturnSteerMaxDeg"))newP53ReturnMax=server.arg("p53ReturnSteerMaxDeg").toFloat();
+  if(server.hasArg("p53SteerImmediate"))newP53SteerImmediate=(uint8_t)(server.arg("p53SteerImmediate").toInt()?1:0);
+  if(server.hasArg("p53OutToleranceDeg"))newP53OutTol=server.arg("p53OutToleranceDeg").toFloat();
+  if(server.hasArg("p53ReturnToleranceDeg"))newP53ReturnTol=server.arg("p53ReturnToleranceDeg").toFloat();
+  if(server.hasArg("p53TurnMaxMs"))newP53TurnMax=(uint32_t)max(0L,server.arg("p53TurnMaxMs").toInt());
+  if(server.hasArg("p53UltrasonicFallbackEnabled"))newP53Fallback=(uint8_t)(server.arg("p53UltrasonicFallbackEnabled").toInt()?1:0);
+  if(server.hasArg("p53FallbackMinTravelCm"))newP53FallbackTravel=server.arg("p53FallbackMinTravelCm").toFloat();
+
+  uint32_t newPillarCooldown=pillarAvoidCooldownMs;
+  float newPillarOutTol=pillarOutToleranceDeg;
+  float newPillarReturnTol=pillarReturnToleranceDeg;
+  uint32_t newPillarYawMax=pillarYawMaxMs;
+  uint32_t newWallAvoidPauseAfterPillarMs=wallAvoidPauseAfterPillarMs;
+  float newStuckRejoinCm=stuckRejoinCm;
+  uint8_t newStuckRejoinPwm=stuckRejoinPwm;
+  uint32_t newStuckRejoinMax=stuckRejoinMaxMs;
+
+  if(server.hasArg("pillarAvoidCooldownMs")){long v=server.arg("pillarAvoidCooldownMs").toInt();newPillarCooldown=(uint32_t)(v<0?0:v);}
+  if(server.hasArg("pillarOutToleranceDeg"))newPillarOutTol=server.arg("pillarOutToleranceDeg").toFloat();
+  if(server.hasArg("pillarReturnToleranceDeg"))newPillarReturnTol=server.arg("pillarReturnToleranceDeg").toFloat();
+  if(server.hasArg("pillarYawMaxMs")){long v=server.arg("pillarYawMaxMs").toInt();newPillarYawMax=(uint32_t)(v<0?0:v);}
+  if(server.hasArg("wallAvoidPauseAfterPillarMs")){long v=server.arg("wallAvoidPauseAfterPillarMs").toInt();newWallAvoidPauseAfterPillarMs=(uint32_t)(v<0?0:v);}
+  if(server.hasArg("stuckRejoinCm"))newStuckRejoinCm=server.arg("stuckRejoinCm").toFloat();
+  if(server.hasArg("stuckRejoinPwm"))newStuckRejoinPwm=(uint8_t)constrain(server.arg("stuckRejoinPwm").toInt(),0,255);
+  if(server.hasArg("stuckRejoinMaxMs")){long v=server.arg("stuckRejoinMaxMs").toInt();newStuckRejoinMax=(uint32_t)(v<0?0:v);}
+
+  float newFrontTrigger=frontEmergencyTriggerCm;
+  float newFrontBackup=frontEmergencyBackupCm;
+  uint8_t newFrontPwm=frontEmergencyBackupPwm;
+  uint32_t newFrontMaxMs=frontEmergencyMaxMs;
+  float newFrontAlignTol=frontEmergencyAlignToleranceDeg;
+  float newFrontAlignCm=frontEmergencyAlignMaxExtraCm;
+  uint8_t newFrontAlignPwm=frontEmergencyAlignPwm;
+  uint32_t newFrontAlignMs=frontEmergencyAlignMaxMs;
+  if(server.hasArg("frontEmergencyTriggerCm"))newFrontTrigger=server.arg("frontEmergencyTriggerCm").toFloat();
+  if(server.hasArg("frontEmergencyBackupCm"))newFrontBackup=server.arg("frontEmergencyBackupCm").toFloat();
+  if(server.hasArg("frontEmergencyBackupPwm"))newFrontPwm=(uint8_t)constrain(server.arg("frontEmergencyBackupPwm").toInt(),0,255);
+  if(server.hasArg("frontEmergencyMaxMs")){long v=server.arg("frontEmergencyMaxMs").toInt();newFrontMaxMs=(uint32_t)(v<0?0:v);}
+  if(server.hasArg("frontEmergencyAlignToleranceDeg"))newFrontAlignTol=server.arg("frontEmergencyAlignToleranceDeg").toFloat();
+  if(server.hasArg("frontEmergencyAlignMaxExtraCm"))newFrontAlignCm=server.arg("frontEmergencyAlignMaxExtraCm").toFloat();
+  if(server.hasArg("frontEmergencyAlignPwm"))newFrontAlignPwm=(uint8_t)constrain(server.arg("frontEmergencyAlignPwm").toInt(),0,255);
+  if(server.hasArg("frontEmergencyAlignMaxMs")){long v=server.arg("frontEmergencyAlignMaxMs").toInt();newFrontAlignMs=(uint32_t)(v<0?0:v);}
+
+  uint8_t newPillarYawStuckEnabled=pillarYawStuckRecoveryEnabled;
+  uint32_t newStuckBackupMaxMs=stuckBackupMaxMs;
+  uint32_t newStuckEncoderTimeoutMs=stuckRecoveryEncoderTimeoutMs;
+  float newStuckRecoveryServoCenterDeg=stuckRecoveryServoCenterDeg;
+  float newStuckSlowdownErrorDeg=stuckSlowdownErrorDeg;
+  uint32_t newStuckYawPriorityMs=stuckYawPriorityMs;
+  float newStuckSideEmergencyStopCm=stuckSideEmergencyStopCm;
+  float newStuckWallTakeoverTriggerCm=stuckWallTakeoverTriggerCm;
+  float newStuckWallTakeoverSteerDeg=stuckWallTakeoverSteerDeg;
+  uint8_t newStuckWallTakeoverPwm=stuckWallTakeoverPwm;
+  uint32_t newStuckWallTakeoverMaxMs=stuckWallTakeoverMaxMs;
+  uint32_t newStuckSideDataLostFaultMs=stuckSideDataLostFaultMs;
+
+  if(server.hasArg("pillarYawStuckRecoveryEnabled"))newPillarYawStuckEnabled=(uint8_t)(server.arg("pillarYawStuckRecoveryEnabled").toInt()?1:0);
+  if(server.hasArg("stuckBackupMaxMs"))newStuckBackupMaxMs=(uint32_t)max(0L,server.arg("stuckBackupMaxMs").toInt());
+  if(server.hasArg("stuckRecoveryEncoderTimeoutMs"))newStuckEncoderTimeoutMs=(uint32_t)max(0L,server.arg("stuckRecoveryEncoderTimeoutMs").toInt());
+  if(server.hasArg("stuckRecoveryServoCenterDeg"))newStuckRecoveryServoCenterDeg=server.arg("stuckRecoveryServoCenterDeg").toFloat();
+  if(server.hasArg("stuckSlowdownErrorDeg"))newStuckSlowdownErrorDeg=server.arg("stuckSlowdownErrorDeg").toFloat();
+  if(server.hasArg("stuckYawPriorityMs"))newStuckYawPriorityMs=(uint32_t)max(0L,server.arg("stuckYawPriorityMs").toInt());
+  if(server.hasArg("stuckSideEmergencyStopCm"))newStuckSideEmergencyStopCm=server.arg("stuckSideEmergencyStopCm").toFloat();
+  if(server.hasArg("stuckWallTakeoverTriggerCm"))newStuckWallTakeoverTriggerCm=server.arg("stuckWallTakeoverTriggerCm").toFloat();
+  if(server.hasArg("stuckWallTakeoverSteerDeg"))newStuckWallTakeoverSteerDeg=server.arg("stuckWallTakeoverSteerDeg").toFloat();
+  if(server.hasArg("stuckWallTakeoverPwm"))newStuckWallTakeoverPwm=(uint8_t)server.arg("stuckWallTakeoverPwm").toInt();
+  if(server.hasArg("stuckWallTakeoverMaxMs"))newStuckWallTakeoverMaxMs=(uint32_t)max(0L,server.arg("stuckWallTakeoverMaxMs").toInt());
+  if(server.hasArg("stuckSideDataLostFaultMs"))newStuckSideDataLostFaultMs=(uint32_t)max(0L,server.arg("stuckSideDataLostFaultMs").toInt());
+
+  if(server.hasArg("firstCorridorSpeed"))first=(uint8_t)constrain(server.arg("firstCorridorSpeed").toInt(),0,255);
+  if(server.hasArg("countsPerWheel"))h.countsPerWheel=server.arg("countsPerWheel").toFloat();
+  if(server.hasArg("wheelDiamCm"))h.wheelDiamCm=server.arg("wheelDiamCm").toFloat();
+
+  if(server.hasArg("servoCenter"))h.servoCenter=constrain(server.arg("servoCenter").toFloat(),0.0f,180.0f);
+  if(server.hasArg("servoLeft"))h.servoLeft=constrain(server.arg("servoLeft").toFloat(),0.0f,180.0f);
+  if(server.hasArg("servoRight"))h.servoRight=constrain(server.arg("servoRight").toFloat(),0.0f,180.0f);
+
+  if(!validateCompetitionSettings(p)||!validateSettings(h)){sendJson(false,"INVALID_TECHNICAL_VALUE");return;}
+  CompetitionSettings old=comp;RobotSettings oldh=cfg;uint8_t oldFirst=firstCorridorSpeed;
+  const bool surpriseWasEnabled=comp.surpriseRuleEnabled!=0;
+
+  int8_t oldRedAvoidDir=redPillarAvoidYawDir,oldGreenAvoidDir=greenPillarAvoidYawDir;
+  float oldBlueExitCm[4],oldBlueExitSteer[4],oldOrangeExitCm[4],oldOrangeExitSteer[4];
+  memcpy(oldBlueExitCm,blueExitCm,sizeof(oldBlueExitCm));memcpy(oldBlueExitSteer,blueExitSteer,sizeof(oldBlueExitSteer));
+  memcpy(oldOrangeExitCm,orangeExitCm,sizeof(oldOrangeExitCm));memcpy(oldOrangeExitSteer,orangeExitSteer,sizeof(oldOrangeExitSteer));
+
+  uint8_t oldBlueId=cameraBlueIntersectionId,oldOrangeId=cameraOrangeIntersectionId;
+  uint8_t oldRedIds[CAMERA_ID_MAX]={0},oldGreenIds[CAMERA_ID_MAX]={0};
+  uint8_t oldRedCount=cameraRedCount,oldGreenCount=cameraGreenCount;
+  memcpy(oldRedIds,cameraRedIds,sizeof(oldRedIds));memcpy(oldGreenIds,cameraGreenIds,sizeof(oldGreenIds));
+
+  float oldFrontTrigger=frontEmergencyTriggerCm,oldFrontBackup=frontEmergencyBackupCm;
+  uint8_t oldFrontPwm=frontEmergencyBackupPwm;uint32_t oldFrontMaxMs=frontEmergencyMaxMs;
+  float oldFrontAlignTol=frontEmergencyAlignToleranceDeg,oldFrontAlignCm=frontEmergencyAlignMaxExtraCm;
+  uint8_t oldFrontAlignPwm=frontEmergencyAlignPwm;uint32_t oldFrontAlignMs=frontEmergencyAlignMaxMs;
+  uint16_t oldP53MinArea=p53MinArea,oldP53MinHeight=p53MinHeightPx;
+  uint8_t oldP53Confirm=p53ConfirmFrames,oldP53DetectPwm=p53DetectPwm,oldP53DistanceGate=p53DistanceGateEnabled,oldP53OutPwm=p53OutPwm,oldP53PassPwm=p53PassPwm,oldP53ReturnPwm=p53ReturnPwm,oldP53Fallback=p53UltrasonicFallbackEnabled,oldP53SteerImmediate=p53SteerImmediate;
+  float oldP53MaxDetectDistance=p53MaxDetectDistanceCm;
+  uint32_t oldP53SizeConfirmMs=p53SizeConfirmMs;
+  uint32_t oldP53HoldMs=p53CameraPriorityHoldMs,oldP53Cooldown=p53CooldownMs,oldP53TurnMax=p53TurnMaxMs;
+  float oldP53RedOut=p53RedOutYawDeg,oldP53GreenOut=p53GreenOutYawDeg,oldP53Pass=p53PassCm,oldP53PassMax=p53PassMaxCm;
+  float oldP53OutKp=p53OutKp,oldP53OutKd=p53OutKd,oldP53OutMin=p53OutSteerMinDeg,oldP53OutMax=p53OutSteerMaxDeg;
+  float oldP53PassKp=p53PassKp,oldP53PassKd=p53PassKd,oldP53PassMin=p53PassSteerMinDeg,oldP53PassMaxSteer=p53PassSteerMaxDeg,oldP53PassDb=p53PassDeadbandDeg;
+  float oldP53ReturnKp=p53ReturnKp,oldP53ReturnKd=p53ReturnKd,oldP53ReturnMin=p53ReturnSteerMinDeg,oldP53ReturnMax=p53ReturnSteerMaxDeg;
+  float oldP53OutTol=p53OutToleranceDeg,oldP53ReturnTol=p53ReturnToleranceDeg,oldP53FallbackTravel=p53FallbackMinTravelCm;
+
+  uint8_t oldPillarYawStuckEnabled=pillarYawStuckRecoveryEnabled;
+  uint32_t oldStuckBackupMaxMs=stuckBackupMaxMs,oldStuckEncoderTimeoutMs=stuckRecoveryEncoderTimeoutMs;
+  float oldStuckRecoveryServoCenterDeg=stuckRecoveryServoCenterDeg,oldStuckSlowdownErrorDeg=stuckSlowdownErrorDeg;
+  uint32_t oldStuckYawPriorityMs=stuckYawPriorityMs;
+  float oldStuckSideEmergencyStopCm=stuckSideEmergencyStopCm,oldStuckWallTakeoverTriggerCm=stuckWallTakeoverTriggerCm,oldStuckWallTakeoverSteerDeg=stuckWallTakeoverSteerDeg;
+  uint8_t oldStuckWallTakeoverPwm=stuckWallTakeoverPwm;
+  uint32_t oldStuckWallTakeoverMaxMs=stuckWallTakeoverMaxMs,oldStuckSideDataLostFaultMs=stuckSideDataLostFaultMs;
+
+  uint8_t oldCourseMemoryEnabled=courseMemoryEnabled,oldCourseSpecialInvertEnabled=courseSpecialInvertEnabled,oldCourseLearningReverseCorners=courseLearningReverseCorners;
+  uint8_t oldCornerPwmMid=cornerPwmMid,oldCornerPwmNear=cornerPwmNear,oldCornerPwmFinal=cornerPwmFinal;
+  float oldCourseMemoryCaptureMaxCm=courseMemoryCaptureMaxCm,oldCourseHeightConfidenceMin=courseHeightConfidenceMin,oldCourseFrontClassifyHalfWidthCm=courseFrontClassifyHalfWidthCm;
+  float oldCourseSonarHeightResidualMaxCm=courseSonarHeightResidualMaxCm,oldCourseSonarHeightMarginCm=courseSonarHeightMarginCm;
+  uint32_t oldCourseObjectClearMs=courseObjectClearMs;
+  float oldOrangeGreenCornerFrontCm=orangeGreenCornerFrontCm,oldOrangeRedCornerFrontCm=orangeRedCornerFrontCm,oldOrangeGreenLeftWallCm=orangeGreenLeftWallCm,oldOrangeRedRightWallCm=orangeRedRightWallCm,oldLearnedCornerWallSteerDeg=learnedCornerWallSteerDeg;
+  uint8_t oldLearnedCornerWallPwm=learnedCornerWallPwm;
+
+  uint32_t oldPillarCooldown=pillarAvoidCooldownMs,oldPillarYawMax=pillarYawMaxMs,oldRejoinMax=stuckRejoinMaxMs;
+  uint32_t oldWallAvoidPauseAfterPillarMs=wallAvoidPauseAfterPillarMs;
+  float oldPillarOutTol=pillarOutToleranceDeg,oldPillarReturnTol=pillarReturnToleranceDeg,oldRejoinCm=stuckRejoinCm;
+  uint8_t oldRejoinPwm=stuckRejoinPwm;
+
+  comp=p;cfg=h;firstCorridorSpeed=first;
+
+  courseMemoryEnabled=newCourseMemoryEnabled;
+  courseSpecialInvertEnabled=newCourseSpecialInvertEnabled;
+  courseLearningReverseCorners=4;
+  cornerPwmMid=newCornerPwmMid;cornerPwmNear=newCornerPwmNear;cornerPwmFinal=newCornerPwmFinal;
+  courseMemoryCaptureMaxCm=newCourseMemoryCaptureMaxCm;
+  courseHeightConfidenceMin=newCourseHeightConfidenceMin;
+  courseFrontClassifyHalfWidthCm=newCourseFrontClassifyHalfWidthCm;
+  courseSonarHeightResidualMaxCm=newCourseSonarHeightResidualMaxCm;
+  courseSonarHeightMarginCm=newCourseSonarHeightMarginCm;
+  courseObjectClearMs=newCourseObjectClearMs;
+  orangeGreenCornerFrontCm=newOrangeGreenCornerFrontCm;
+  orangeRedCornerFrontCm=newOrangeRedCornerFrontCm;
+  orangeGreenLeftWallCm=newOrangeGreenLeftWallCm;
+  orangeRedRightWallCm=newOrangeRedRightWallCm;
+  learnedCornerWallSteerDeg=newLearnedCornerWallSteerDeg;
+  learnedCornerWallPwm=newLearnedCornerWallPwm;
+
+  redPillarAvoidYawDir=newRedAvoidDir;greenPillarAvoidYawDir=newGreenAvoidDir;
+  memcpy(blueExitCm,newBlueExitCm,sizeof(blueExitCm));memcpy(blueExitSteer,newBlueExitSteer,sizeof(blueExitSteer));
+  memcpy(orangeExitCm,newOrangeExitCm,sizeof(orangeExitCm));memcpy(orangeExitSteer,newOrangeExitSteer,sizeof(orangeExitSteer));
+
+  cameraBlueIntersectionId=newBlueId;cameraOrangeIntersectionId=newOrangeId;
+  cameraRedCount=newRedCount;cameraGreenCount=newGreenCount;
+  memcpy(cameraRedIds,newRedIds,sizeof(cameraRedIds));
+  memcpy(cameraGreenIds,newGreenIds,sizeof(cameraGreenIds));
+
+  frontEmergencyTriggerCm=newFrontTrigger;frontEmergencyBackupCm=newFrontBackup;
+  frontEmergencyBackupPwm=newFrontPwm;frontEmergencyMaxMs=newFrontMaxMs;
+  frontEmergencyAlignToleranceDeg=newFrontAlignTol;frontEmergencyAlignMaxExtraCm=newFrontAlignCm;
+  frontEmergencyAlignPwm=newFrontAlignPwm;frontEmergencyAlignMaxMs=newFrontAlignMs;
+  p53MinArea=newP53MinArea;p53MinHeightPx=newP53MinHeight;p53ConfirmFrames=newP53Confirm;
+  p53SizeConfirmMs=newP53SizeConfirmMs;
+  p53DistanceGateEnabled=newP53DistanceGate;p53MaxDetectDistanceCm=newP53MaxDetectDistance;
+  p53CameraPriorityHoldMs=newP53HoldMs;p53CooldownMs=newP53Cooldown;p53DetectPwm=newP53DetectPwm;
+  p53RedOutYawDeg=newP53RedOut;p53GreenOutYawDeg=newP53GreenOut;p53PassCm=newP53Pass;p53PassMaxCm=newP53PassMax;
+  p53OutPwm=newP53OutPwm;p53PassPwm=newP53PassPwm;p53ReturnPwm=newP53ReturnPwm;
+  p53OutKp=newP53OutKp;p53OutKd=newP53OutKd;p53OutSteerMinDeg=newP53OutMin;p53OutSteerMaxDeg=newP53OutMax;
+  p53PassKp=newP53PassKp;p53PassKd=newP53PassKd;p53PassSteerMinDeg=newP53PassMin;p53PassSteerMaxDeg=newP53PassMaxSteer;p53PassDeadbandDeg=newP53PassDb;
+  p53ReturnKp=newP53ReturnKp;p53ReturnKd=newP53ReturnKd;p53ReturnSteerMinDeg=newP53ReturnMin;p53ReturnSteerMaxDeg=newP53ReturnMax;
+  p53SteerImmediate=newP53SteerImmediate;p53OutToleranceDeg=newP53OutTol;p53ReturnToleranceDeg=newP53ReturnTol;p53TurnMaxMs=newP53TurnMax;
+  p53UltrasonicFallbackEnabled=newP53Fallback;p53FallbackMinTravelCm=newP53FallbackTravel;
+
+  pillarYawStuckRecoveryEnabled=newPillarYawStuckEnabled;
+  stuckBackupMaxMs=newStuckBackupMaxMs;stuckRecoveryEncoderTimeoutMs=newStuckEncoderTimeoutMs;
+  stuckRecoveryServoCenterDeg=newStuckRecoveryServoCenterDeg;stuckSlowdownErrorDeg=newStuckSlowdownErrorDeg;
+  stuckYawPriorityMs=newStuckYawPriorityMs;stuckSideEmergencyStopCm=newStuckSideEmergencyStopCm;
+  stuckWallTakeoverTriggerCm=newStuckWallTakeoverTriggerCm;stuckWallTakeoverSteerDeg=newStuckWallTakeoverSteerDeg;
+  stuckWallTakeoverPwm=newStuckWallTakeoverPwm;stuckWallTakeoverMaxMs=newStuckWallTakeoverMaxMs;
+  stuckSideDataLostFaultMs=newStuckSideDataLostFaultMs;
+  resetExactStuckRuntime();
+
+  pillarAvoidCooldownMs=newPillarCooldown;pillarOutToleranceDeg=newPillarOutTol;
+  pillarReturnToleranceDeg=newPillarReturnTol;pillarYawMaxMs=newPillarYawMax;
+  wallAvoidPauseAfterPillarMs=newWallAvoidPauseAfterPillarMs;
+  stuckRejoinCm=newStuckRejoinCm;stuckRejoinPwm=newStuckRejoinPwm;stuckRejoinMaxMs=newStuckRejoinMax;
+
+  uint16_t nvsMask=saveAllCurrentSettingsMask();
+  bool nvsRecovered=false;
+
+  if(nvsMask!=NVS_OK_ALL){
+
+    logLine(String("NVS_REPAIR ")+nvsFailedGroups(nvsMask));
+    cleanupObsoleteNvsNamespaces();
+    repairFailedCurrentNvsNamespaces(nvsMask);
+    delay(5);
+
+    nvsMask=saveAllCurrentSettingsMask();
+    nvsRecovered=(nvsMask==NVS_OK_ALL);
+
+    if(nvsRecovered)saveCourseMemoryData();
+  }
+
+  if(nvsMask!=NVS_OK_ALL){
+    const String nvsFailureMessage=String("NVS_SAVE_FAILED: ")+nvsFailedGroups(nvsMask);
+    logLine(nvsFailureMessage);
+    comp=old;cfg=oldh;firstCorridorSpeed=oldFirst;
+
+    courseMemoryEnabled=oldCourseMemoryEnabled;
+    courseSpecialInvertEnabled=oldCourseSpecialInvertEnabled;
+    courseLearningReverseCorners=4;
+    cornerPwmMid=oldCornerPwmMid;cornerPwmNear=oldCornerPwmNear;cornerPwmFinal=oldCornerPwmFinal;
+    courseMemoryCaptureMaxCm=oldCourseMemoryCaptureMaxCm;
+    courseHeightConfidenceMin=oldCourseHeightConfidenceMin;
+    courseFrontClassifyHalfWidthCm=oldCourseFrontClassifyHalfWidthCm;
+    courseSonarHeightResidualMaxCm=oldCourseSonarHeightResidualMaxCm;
+    courseSonarHeightMarginCm=oldCourseSonarHeightMarginCm;
+    courseObjectClearMs=oldCourseObjectClearMs;
+    orangeGreenCornerFrontCm=oldOrangeGreenCornerFrontCm;
+    orangeRedCornerFrontCm=oldOrangeRedCornerFrontCm;
+    orangeGreenLeftWallCm=oldOrangeGreenLeftWallCm;
+    orangeRedRightWallCm=oldOrangeRedRightWallCm;
+    learnedCornerWallSteerDeg=oldLearnedCornerWallSteerDeg;
+    learnedCornerWallPwm=oldLearnedCornerWallPwm;
+
+    redPillarAvoidYawDir=oldRedAvoidDir;greenPillarAvoidYawDir=oldGreenAvoidDir;
+    memcpy(blueExitCm,oldBlueExitCm,sizeof(blueExitCm));memcpy(blueExitSteer,oldBlueExitSteer,sizeof(blueExitSteer));
+    memcpy(orangeExitCm,oldOrangeExitCm,sizeof(orangeExitCm));memcpy(orangeExitSteer,oldOrangeExitSteer,sizeof(orangeExitSteer));
+
+    cameraBlueIntersectionId=oldBlueId;cameraOrangeIntersectionId=oldOrangeId;
+    cameraRedCount=oldRedCount;cameraGreenCount=oldGreenCount;
+    memcpy(cameraRedIds,oldRedIds,sizeof(cameraRedIds));
+    memcpy(cameraGreenIds,oldGreenIds,sizeof(cameraGreenIds));
+
+    frontEmergencyTriggerCm=oldFrontTrigger;frontEmergencyBackupCm=oldFrontBackup;
+    frontEmergencyBackupPwm=oldFrontPwm;frontEmergencyMaxMs=oldFrontMaxMs;
+    frontEmergencyAlignToleranceDeg=oldFrontAlignTol;frontEmergencyAlignMaxExtraCm=oldFrontAlignCm;
+    frontEmergencyAlignPwm=oldFrontAlignPwm;frontEmergencyAlignMaxMs=oldFrontAlignMs;
+    p53MinArea=oldP53MinArea;p53MinHeightPx=oldP53MinHeight;p53ConfirmFrames=oldP53Confirm;
+    p53SizeConfirmMs=oldP53SizeConfirmMs;
+    p53DistanceGateEnabled=oldP53DistanceGate;p53MaxDetectDistanceCm=oldP53MaxDetectDistance;
+    p53CameraPriorityHoldMs=oldP53HoldMs;p53CooldownMs=oldP53Cooldown;p53DetectPwm=oldP53DetectPwm;
+    p53RedOutYawDeg=oldP53RedOut;p53GreenOutYawDeg=oldP53GreenOut;p53PassCm=oldP53Pass;p53PassMaxCm=oldP53PassMax;
+    p53OutPwm=oldP53OutPwm;p53PassPwm=oldP53PassPwm;p53ReturnPwm=oldP53ReturnPwm;
+    p53OutKp=oldP53OutKp;p53OutKd=oldP53OutKd;p53OutSteerMinDeg=oldP53OutMin;p53OutSteerMaxDeg=oldP53OutMax;
+    p53PassKp=oldP53PassKp;p53PassKd=oldP53PassKd;p53PassSteerMinDeg=oldP53PassMin;p53PassSteerMaxDeg=oldP53PassMaxSteer;p53PassDeadbandDeg=oldP53PassDb;
+    p53ReturnKp=oldP53ReturnKp;p53ReturnKd=oldP53ReturnKd;p53ReturnSteerMinDeg=oldP53ReturnMin;p53ReturnSteerMaxDeg=oldP53ReturnMax;
+    p53SteerImmediate=oldP53SteerImmediate;p53OutToleranceDeg=oldP53OutTol;p53ReturnToleranceDeg=oldP53ReturnTol;p53TurnMaxMs=oldP53TurnMax;
+    p53UltrasonicFallbackEnabled=oldP53Fallback;p53FallbackMinTravelCm=oldP53FallbackTravel;
+
+    pillarYawStuckRecoveryEnabled=oldPillarYawStuckEnabled;
+    stuckBackupMaxMs=oldStuckBackupMaxMs;stuckRecoveryEncoderTimeoutMs=oldStuckEncoderTimeoutMs;
+    stuckRecoveryServoCenterDeg=oldStuckRecoveryServoCenterDeg;stuckSlowdownErrorDeg=oldStuckSlowdownErrorDeg;
+    stuckYawPriorityMs=oldStuckYawPriorityMs;stuckSideEmergencyStopCm=oldStuckSideEmergencyStopCm;
+    stuckWallTakeoverTriggerCm=oldStuckWallTakeoverTriggerCm;stuckWallTakeoverSteerDeg=oldStuckWallTakeoverSteerDeg;
+    stuckWallTakeoverPwm=oldStuckWallTakeoverPwm;stuckWallTakeoverMaxMs=oldStuckWallTakeoverMaxMs;
+    stuckSideDataLostFaultMs=oldStuckSideDataLostFaultMs;
+    resetExactStuckRuntime();
+
+    pillarAvoidCooldownMs=oldPillarCooldown;pillarOutToleranceDeg=oldPillarOutTol;
+    pillarReturnToleranceDeg=oldPillarReturnTol;pillarYawMaxMs=oldPillarYawMax;
+    wallAvoidPauseAfterPillarMs=oldWallAvoidPauseAfterPillarMs;
+    stuckRejoinCm=oldRejoinCm;stuckRejoinPwm=oldRejoinPwm;stuckRejoinMaxMs=oldRejoinMax;
+    sendJson(false,nvsFailureMessage);return;
+  }
+  if(comp.surpriseRuleEnabled==0){
+
+    modifiedTrack=ModifiedPillarTrack();
+    activePillarModified=false;
+    resetSurpriseEvidence();
+    p53ConfirmHeightMm=100;
+    p53SizeVotes50=0;
+    p53SizeVotes150=0;
+    logLine(surpriseWasEnabled
+              ?"SURPRISE_OFF_MASTER_NORMAL_MODE"
+              :"SURPRISE_OFF_CONFIRMED_NORMAL_MODE");
+  }
+  writeSteering(0,true);
+  sendJson(true,nvsRecovered?"SETTINGS_SAVED_AFTER_NVS_CLEANUP":"ALL_2026_SETTINGS_SAVED");
+}
+
+void onCourseMemoryClear(){
+  if(!authorized())return;
+  if(raceRunning||state==MANUAL||otaActive){sendJson(false,"STOP_MISSION_BEFORE_CLEARING_MEMORY");return;}
+  clearCourseMemoryData();
+  logLine("V64_COURSE_MEMORY_CLEARED");
+  sendJson(true,"COURSE_MEMORY_CLEARED");
+}
+
+void onDefaults(){
+  if(!authorized())return;
+  if(raceRunning||otaActive){sendJson(false,"STOP_FIRST");return;}
+
+  comp=CompetitionSettings();
+  firstCorridorSpeed=255;
+  resetFrontRecoverySettings();
+  resetPillarRecoverySettings();
+  resetCameraIdSettings();
+  resetBehaviorSettings();
+  resetCourseMemorySettings();
+  resetP53Settings();
+  resetExactStuckSettings();
+
+  uint16_t m=saveAllCurrentSettingsMask();
+  if(m!=NVS_OK_ALL){
+    cleanupObsoleteNvsNamespaces();
+    repairFailedCurrentNvsNamespaces(m);
+    delay(5);
+    m=saveAllCurrentSettingsMask();
+    if(m==NVS_OK_ALL)saveCourseMemoryData();
+  }
+  if(m!=NVS_OK_ALL){
+    sendJson(false,String("DEFAULTS_NVS_SAVE_FAILED: ")+nvsFailedGroups(m));
+    return;
+  }
+  sendJson(true,"2026_DEFAULTS_RESTORED");
+}
+
+void onWifi(){if(!authorized())return;if(otaActive){sendJson(false,"OTA_ACTIVE");return;}
+  if(raceRunning||state==MANUAL){sendJson(false,"STOP_MISSION_BEFORE_WIFI_CHANGE");return;}
+  if(server.arg("action")=="forget") {
+    Preferences n;if(!n.begin(EMAM_NET_NS,false)){sendJson(false,"NVS_FAILED");return;}
+    n.putString("ssid","");n.putString("password","");n.end();
+    localSSID="";localPassword="";wifiChangePending=false;
+    WiFi.disconnect(false,false);sendJson(true,"ROUTER_FORGOTTEN_AP_STILL_AVAILABLE");return;
+  }
+  String ssid=server.arg("ssid"),pass=server.arg("password");
+  if(ssid.length()<1||ssid.length()>32||pass.length()<8||pass.length()>63){sendJson(false,"INVALID_WIFI_CREDENTIALS");return;}
+  Preferences p;if(!p.begin(EMAM_NET_NS,false)){sendJson(false,"NVS_FAILED");return;}
+  p.putString("ssid",ssid);p.putString("password",pass);p.end();
+  localSSID=ssid;localPassword=pass;wifiChangePending=true;wifiChangeAt=millis();
+  sendJson(true,"SAVED_CONNECTING_KEEP_ESP32_AP_AS_BACKUP");
+}
+void onPillarLearn(){
+  if(!authorized())return;
+  if(raceRunning||state==MANUAL||otaActive){sendJson(false,"STOP_ROBOT_BEFORE_LEARNING");return;}
+  int height=server.arg("height").toInt();
+  if(height!=50&&height!=100&&height!=150){sendJson(false,"HEIGHT_MUST_BE_50_100_OR_150");return;}
+
+  const bool learnFrontDistance=server.hasArg("distance");
+  const float actualFrontDistanceCm=learnFrontDistance?server.arg("distance").toFloat():0.0f;
+  if(learnFrontDistance &&
+     (!isfinite(actualFrontDistanceCm) || actualFrontDistanceCm<=1.0f || actualFrontDistanceCm>500.0f)){
+    sendJson(false,"FRONT_DISTANCE_MUST_BE_1_TO_500_CM");return;
+  }
+
+  if(!cameraReady){sendJson(false,"HUSKYLENS_NOT_READY");return;}
+
+  CameraObservation first=cameraSnapshot();
+  if(!first.pillarTime || (uint32_t)(millis()-first.pillarTime)>500UL ||
+     (first.pillarColor!=PILLAR_RED&&first.pillarColor!=PILLAR_GREEN)){
+    sendJson(false,"NO_LIVE_RED_OR_GREEN_PILLAR");return;
+  }
+
+  const int expectedColor=first.pillarColor;
+  float hs[15]={0},ws[15]={0},cys[15]={0},bots[15]={0};
+  uint8_t count=0;uint32_t lastSeq=0;uint32_t started=millis();
+
+  while(count<12 && (uint32_t)(millis()-started)<900UL){
+    CameraObservation c=cameraSnapshot();
+    if(c.pillarSeq!=lastSeq && c.pillarColor==expectedColor &&
+       (uint32_t)(millis()-c.pillarTime)<=350UL && c.pillarH>4 && c.pillarW>2){
+      lastSeq=c.pillarSeq;
+      hs[count]=(float)c.pillarH;
+      ws[count]=(float)c.pillarW;
+      cys[count]=(float)c.pillarY;
+      bots[count]=(float)c.pillarBottom;
+      count++;
+    }
+    delay(12);
+  }
+  if(count<5){sendJson(false,"NOT_ENOUGH_STABLE_CAMERA_FRAMES");return;}
+
+  auto trimmedMean=[&](float *a)->float{
+    for(uint8_t i=0;i<count;i++)for(uint8_t j=i+1;j<count;j++)if(a[j]<a[i]){
+      float t=a[i];a[i]=a[j];a[j]=t;
+    }
+    uint8_t lo=count>=7?1:0,hi=count>=7?count-1:count;
+    float sum=0;uint8_t n=0;
+    for(uint8_t i=lo;i<hi;i++){sum+=a[i];n++;}
+    return n?sum/(float)n:a[count/2];
+  };
+
+  float hAvg=trimmedMean(hs);
+  float wAvg=trimmedMean(ws);
+  float cyAvg=trimmedMean(cys);
+  float bottomAvg=trimmedMean(bots);
+
+  addPillarCameraSample(expectedColor,height,hAvg,wAvg,cyAvg,bottomAvg);
+  if(!savePillarLearning()){sendJson(false,"CAM_LEARN_NVS_FAIL");return;}
+
+  float learnedA=0.0f,learnedB=0.0f,oldA=0.0f;
+  if(learnFrontDistance){
+    float *aPtr=nullptr;
+
+    if(expectedColor==PILLAR_RED){
+      if(height==50){aPtr=&comp.redShortA;learnedB=comp.redShortB;}
+      else if(height==150){aPtr=&comp.redTallA;learnedB=comp.redTallB;}
+      else {aPtr=&comp.redA;learnedB=comp.redB;}
+    }else{
+      if(height==50){aPtr=&comp.greenShortA;learnedB=comp.greenShortB;}
+      else if(height==150){aPtr=&comp.greenTallA;learnedB=comp.greenTallB;}
+      else {aPtr=&comp.greenA;learnedB=comp.greenB;}
+    }
+
+    oldA=*aPtr;
+    learnedA=(actualFrontDistanceCm-learnedB)*hAvg;
+    if(!isfinite(learnedA) || learnedA<=0.0f){
+      sendJson(false,"CAM_A_INVALID");return;
+    }
+
+    *aPtr=learnedA;
+    if(!saveCompetitionSettings()){
+      *aPtr=oldA;
+      sendJson(false,"FRONT_NVS_FAIL");return;
+    }
+  }
+
+  int idx=pillarLearnIndex(expectedColor,height);
+  String msg=learnFrontDistance?"FDL ":"CL ";
+  msg+=(expectedColor==PILLAR_RED?"RED ":"GREEN ");
+  msg+=String(height)+"mm samples="+String(pillarLearn.count[idx])+
+       " H="+String(hAvg,1);
+
+  if(learnFrontDistance){
+    msg+=" actual="+String(actualFrontDistanceCm,1)+
+         "cm A="+String(learnedA,2)+
+         " B="+String(learnedB,2);
+  }else{
+    msg+=" W="+String(wAvg,1)+
+         " CY="+String(cyAvg,1)+
+         " BOTTOM="+String(bottomAvg,1);
+  }
+
+  logLine(msg);
+  sendJson(true,msg);
+}
+void onPillarLearnReset(){
+  if(!authorized())return;
+  if(raceRunning||state==MANUAL||otaActive){sendJson(false,"STOP_ROBOT_BEFORE_RESET_LEARNING");return;}
+  clearPillarLearning();
+  if(!savePillarLearning()){sendJson(false,"CAMERA_LEARNING_RESET_NVS_FAILED_AFTER_REPAIR");return;}
+  logLine("PILLAR_HEIGHT_LEARNING_RESET");
+  sendJson(true,"ALL_PILLAR_HEIGHT_LEARNING_CLEARED");
+}
+
+void onLive(){
+  if(!authorized())return;
+  CameraObservation cs=cameraSnapshot();
+  String s;s.reserve(5200);
+
+  const bool livePillar=cs.pillarTime && (uint32_t)(millis()-cs.pillarTime)<=500UL;
+  uint8_t previewHeightMm=100,previewSamplesUsed=0;
+  float previewZ=999.0f,previewHeightConfidence=0.0f,previewHeightScore=999.0f;
+  if(livePillar){
+    classifyLivePillarHeight(cs.pillarColor,cs.pillarH,cs.pillarW,cs.pillarY,cs.pillarBottom,
+                            previewHeightMm,previewZ,previewHeightConfidence,
+                            previewHeightScore,previewSamplesUsed);
+  }
+  const float previewSide=livePillar?p72CorrectedPillarSide(previewZ,cs.pillarX,yaw,yawTarget):0.0f;
+  const float previewIntrusion=livePillar?pathIntrusionFor(previewSide,comp.normalPathHalfWidthCm):-999.0f;
+  const bool previewPathThreat=livePillar && previewIntrusion>=comp.minPathIntrusionCm;
+
+  s="{\"state\":\"";s+=stateText(state);s+="\",\"mode\":\"";s+=modeText();s+="\"";
+  #define L(k,v) s+=",\"" k "\":";s+=String(v);
+  L("route",routeDir);L("yaw",yaw);L("target",yawTarget);L("steer",steeringDeg);
+  L("front",frontCm);L("left",leftCm);L("right",rightCm);L("pwm",appliedMotorPwm);
+  L("frontFresh",frontFresh()?1:0);L("frontPollAlive",frontPollingAlive()?1:0);
+  L("frontValidAgeMs",frontValidAgeMs());L("frontInvalidStreak",frontInvalidStreak);
+  L("turns",turnCount);L("imuFresh",yawFresh()?1:0);L("cam",cameraReady?1:0);
+  L("cornerArmed",cornerArmed?1:0);L("cameraMarkerArmed",allowCameraMarker?1:0);
+  L("pendingIntersection",pendingIntersection?1:0);L("pillarsFrontGateCm",comp.pillarsFrontGateCm);
+  L("cornerTravelCm",traveledCm(lastCornerTicks));
+
+  const uint8_t memRoute=courseRouteIndex();
+  const uint8_t memCorr=courseCurrentCorridor();
+  L("memoryEnabled",courseMemoryEnabled);L("memoryCorridor",memCorr+1);
+  if(memRoute<2){
+    L("memoryP1Valid",courseMemory.slot[memRoute][memCorr][0].valid);
+    L("memoryP1Color",courseMemory.slot[memRoute][memCorr][0].color);
+    L("memoryP1Height",courseMemory.slot[memRoute][memCorr][0].heightMm);
+    L("memoryP2Valid",courseMemory.slot[memRoute][memCorr][1].valid);
+    L("memoryP2Color",courseMemory.slot[memRoute][memCorr][1].color);
+    L("memoryP2Height",courseMemory.slot[memRoute][memCorr][1].heightMm);
+  }else{
+    L("memoryP1Valid",0);L("memoryP1Color",0);L("memoryP1Height",0);
+    L("memoryP2Valid",0);L("memoryP2Color",0);L("memoryP2Height",0);
+  }
+  L("learnedPlanActive",learnedCornerPlanActive?1:0);
+  L("learnedPlanColor",learnedCornerPlanFirstColor);
+  L("learnedPlanFrontGate",learnedCornerPlanFrontGateCm);
+  L("learnedPlanWallSide",learnedCornerPlanWallSide);
+  L("mapRangeCm",courseMemoryCaptureMaxCm);
+
+  s+=",\"mapBlue\":[";
+  for(uint8_t c=0;c<4;c++){
+    for(uint8_t p=0;p<2;p++){
+      if(c||p)s+=",";
+      const CoursePillarSlot &m=courseMemory.slot[0][c][p];
+      s+="[";s+=String(m.valid);s+=",";s+=String(m.color);s+=",";
+      s+=String(m.heightMm);s+=",";s+=String(m.corridorDistanceCm,1);s+=",";
+      s+=String(m.sideCm,1);s+=",";s+=String(courseSeenThisRace[0][c][p]?1:0);s+="]";
+    }
+  }
+  s+="]";
+
