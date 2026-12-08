@@ -15,6 +15,7 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
 - [Strategy of the Robot](#strategy)
   - [Open Round](#open)
   - [Obstacle Round](#obstacle)
+  - [Videos](video/video.md)
 - [How the ESP32 Was Utilized](#hesp32)
 - [Robot Components](#robotcomponents)
   - [Robot Pics](v-photos/Robot_Pictures.md)
