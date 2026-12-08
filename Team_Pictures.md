@@ -12,7 +12,7 @@
   <tr>
     <td align="center">
       <h3>Funny Photo</h3>
-      <img src="https://raw.githubusercontent.com/benjames7imar/Practice/main/FunnyPhoto.jpg" width="650" alt="Funny Photo" />
+      <img src="https://raw.githubusercontent.com/benjames7imar/Practice/main/FunnyPhoto.jpeg" width="650" alt="Funny Photo" />
     </td>
   </tr>
 </table>
