@@ -11,13 +11,13 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
 ## Table of Contents
 
 - [The Team](#team)
-  - [Team Photos](Team_Pictures.md)
+  - [Team Photos](t-photos/Team_Pictures.md)
 - [Strategy of the Robot](#strategy)
   - [Open Round](#open)
   - [Obstacle Round](#obstacle)
 - [How the ESP32 Was Utilized](#hesp32)
 - [Robot Components](#robotcomponents)
-  - [Robot Pics](Robot_Pictures.md)
+  - [Robot Pics](v-photos/Robot_Pictures.md)
   - [ESP32-WROOM-32D](#esp32)
     - [Circuit, Schematic & Pin Map](Circuit_Schematic_&_Pin_Map.md)
   - [HuskyLens V2](#huskylens)
@@ -75,7 +75,7 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
   </tr>
 </table>
 
-> 📸 **[View Full Team Photos (Official & Funny)](Team_Pictures.md)**
+> 📸 **[View Full Team Photos (Official & Funny)](t-photos/Team_Pictures.md)**
 
 Our robot combines computer vision, sensor feedback, and intelligent control to navigate the field in both open and obstacle rounds.
 
@@ -116,7 +116,7 @@ The ESP32-WROOM-32D serves as the main controller and central brain of the robot
 
 ## Robot Components <a id="robotcomponents"></a>
 
-> 🤖 **[View Robot Pics (Front, Back, Top, Bottom, Right, Left)](Robot_Pictures.md)**
+> 🤖 **[View Robot Pics (Front, Back, Top, Bottom, Right, Left)](v-photos/Robot_Pictures.md)**
 
 ### ESP32-WROOM-32D <a id="esp32"></a>
 
