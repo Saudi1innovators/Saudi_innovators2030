@@ -32,7 +32,7 @@ This repository contains the documentation for the **Saudi Innovators 2030** tea
   - [Battery / Power Supply](#battery)
   - [Voltage Regulator](#vregulator)
   - [Laser Cutting](#lasercutting)
-    - [Laser Cut](Laser_Cut.md)
+    - [Laser Cut](models/Laser_Cut.md)
 - [3D Design & CAD](#cad)
 - [Source Code](#source-code)
 
@@ -245,7 +245,7 @@ Since the battery provides higher voltage than the sensors and controllers can h
 
 A laser cutter was used to manufacture a single gear for the robot.
 
-> ⚙️ **[View Laser Cut Details](Laser_Cut.md)**
+> ⚙️ **[View Laser Cut Details](models/Laser_Cut.md)**
 
 | Attribute | Details |
 | :--- | :--- |
@@ -255,7 +255,7 @@ A laser cutter was used to manufacture a single gear for the robot.
 
 ## 3D Design & CAD <a id="cad"></a>
 
-All custom 3D models, sensor brackets, and CAD files are available in the **[3D Design & CAD](3D_Design_&_CAD.md)** directory.
+All custom 3D models, sensor brackets, and CAD files are available in the **[3D Design & CAD](models/3D_Design_&_CAD.md)** directory.
 
 ---
 
